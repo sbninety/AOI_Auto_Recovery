@@ -1,4 +1,3 @@
-
 #define WIN32_LEAN_AND_MEAN
 
 #include <winsock2.h>
@@ -14,6 +13,60 @@
 #include "../Common/Logger.h"
 
 #pragma comment(lib, "Ws2_32.lib")
+
+bool ConnectToServer(
+    const char* serverIP,
+    SOCKET& clientSocket)
+{
+    clientSocket = socket(
+        AF_INET,
+        SOCK_STREAM,
+        IPPROTO_TCP
+    );
+
+    if (clientSocket == INVALID_SOCKET)
+    {
+        AOILogger::Error("Cannot create socket.");
+        return false;
+    }
+
+    sockaddr_in serverAddress{};
+
+    serverAddress.sin_family = AF_INET;
+
+    serverAddress.sin_port = htons(
+        AOIConfig::SERVER_PORT
+    );
+
+    if (InetPtonA(
+        AF_INET,
+        serverIP,
+        &serverAddress.sin_addr
+    ) != 1)
+    {
+        AOILogger::Error("Invalid server IP.");
+        return false;
+    }
+
+    AOILogger::Info(
+        "Connecting to server " +
+        std::string(serverIP)
+    );
+
+    if (connect(
+        clientSocket,
+        reinterpret_cast<sockaddr*>(&serverAddress),
+        sizeof(serverAddress)
+    ) == SOCKET_ERROR)
+    {
+        AOILogger::Error("Connection failed.");
+        return false;
+    }
+
+    AOILogger::Info("Connected successfully.");
+
+    return true;
+}
 
 int main(int argc, char* argv[])
 {
@@ -36,68 +89,39 @@ int main(int argc, char* argv[])
         return 1;
     }
 
-    SOCKET clientSocket = socket(
-        AF_INET,
-        SOCK_STREAM,
-        IPPROTO_TCP
-    );
+    SOCKET clientSocket = INVALID_SOCKET;
 
-    if (clientSocket == INVALID_SOCKET)
+    if (!ConnectToServer(argv[1], clientSocket))
     {
-        AOILogger::Error("Cannot create client socket.");
+        if (clientSocket != INVALID_SOCKET)
+            closesocket(clientSocket);
+
         WSACleanup();
-        return 1;
-    }
-
-    sockaddr_in serverAddress{};
-
-    serverAddress.sin_family = AF_INET;
-
-    serverAddress.sin_port = htons(
-        AOIConfig::SERVER_PORT
-    );
-
-    if (InetPtonA(
-        AF_INET,
-        argv[1],
-        &serverAddress.sin_addr
-    ) != 1)
-    {
-        AOILogger::Error("Invalid server IP.");
-
-        closesocket(clientSocket);
-        WSACleanup();
-
-        return 1;
-    }
-
-    AOILogger::Info(
-        "Connecting to server " +
-        std::string(argv[1])
-    );
-
-    if (connect(
-        clientSocket,
-        reinterpret_cast<sockaddr*>(&serverAddress),
-        sizeof(serverAddress)
-    ) == SOCKET_ERROR)
-    {
-        AOILogger::Error("Connection failed.");
-
-        closesocket(clientSocket);
-        WSACleanup();
-
         system("pause");
+
         return 1;
     }
 
-    AOILogger::Info("Connected successfully.");
+    // STEP 1: Detect Grab Timeout
+    std::cout << "\n";
+    AOILogger::Info(
+        "Waiting for Grab Timeout simulation..."
+    );
 
     std::cout
-        << "\nPress ENTER to simulate Grab Timeout...\n";
+        << "Press ENTER to simulate Grab Timeout.\n";
 
     std::cin.get();
 
+    // STEP 2: Reset first
+    if (AOIConfig::SIMULATION_MODE)
+    {
+        AOILogger::Simulation(
+            "CLICK: Reset Grab Timeout"
+        );
+    }
+
+    // STEP 3: Send recovery command
     AOILogger::Info("Sending RECOVER command...");
 
     if (!AOINetwork::SendLine(
@@ -112,7 +136,12 @@ int main(int argc, char* argv[])
         return 1;
     }
 
+    // STEP 4: Wait for server
     std::string response;
+
+    AOILogger::Info(
+        "Waiting for server to complete Launch..."
+    );
 
     if (!AOINetwork::ReceiveLine(
         clientSocket,
@@ -126,22 +155,10 @@ int main(int argc, char* argv[])
         return 1;
     }
 
-    if (response == "RECOVERY_BUSY")
-    {
-        AOILogger::Error(
-            "Server is already processing recovery."
-        );
-
-        closesocket(clientSocket);
-        WSACleanup();
-
-        return 1;
-    }
-
     if (response != "LAUNCH_OK")
     {
         AOILogger::Error(
-            "Unexpected server response: " + response
+            "Recovery failed: " + response
         );
 
         closesocket(clientSocket);
@@ -152,12 +169,9 @@ int main(int argc, char* argv[])
 
     AOILogger::Info("Server confirmed Launch.");
 
+    // STEP 5: Wait 20 seconds
     AOILogger::Info(
-        "Waiting " +
-        std::to_string(
-            AOIConfig::LAUNCH_WAIT_SECONDS
-        ) +
-        " seconds..."
+        "Waiting 20 seconds before Start..."
     );
 
     std::this_thread::sleep_for(
@@ -166,13 +180,17 @@ int main(int argc, char* argv[])
         )
     );
 
+    // STEP 6: Start AOI
     if (AOIConfig::SIMULATION_MODE)
     {
-        AOILogger::Simulation("Reset Grab Timeout");
-        AOILogger::Simulation("Start AOI");
+        AOILogger::Simulation(
+            "CLICK: Start AOI"
+        );
     }
 
-    AOILogger::Info("Recovery simulation completed.");
+    AOILogger::Info(
+        "Recovery simulation completed."
+    );
 
     closesocket(clientSocket);
     WSACleanup();
