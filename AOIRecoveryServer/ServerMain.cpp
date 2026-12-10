@@ -1,5 +1,4 @@
-
-#define WIN32_LEAN_AND_MEAN
+﻿#define WIN32_LEAN_AND_MEAN
 
 #include <winsock2.h>
 #include <ws2tcpip.h>
@@ -9,7 +8,6 @@
 #include <thread>
 #include <chrono>
 #include <atomic>
-#include <mutex>
 
 #include "../Common/Config.h"
 #include "../Common/Network.h"
@@ -18,12 +16,12 @@
 #pragma comment(lib, "Ws2_32.lib")
 
 std::atomic<bool> g_recoveryRunning(false);
-std::mutex g_recoveryMutex;
 
 void HandleClient(SOCKET clientSocket)
 {
     std::string command;
 
+    // Nhận lệnh từ máy dưới
     if (!AOINetwork::ReceiveLine(clientSocket, command))
     {
         AOILogger::Error("Failed to receive command.");
@@ -31,21 +29,25 @@ void HandleClient(SOCKET clientSocket)
         return;
     }
 
-    AOILogger::Info("Received command: " + command);
+    AOILogger::Info("Received: " + command);
 
     if (command != "RECOVER")
     {
-        AOINetwork::SendLine(clientSocket, "INVALID_COMMAND");
+        AOINetwork::SendLine(
+            clientSocket,
+            "INVALID_COMMAND"
+        );
+
         closesocket(clientSocket);
         return;
     }
 
+    // Chống chạy recovery trùng
     bool expected = false;
 
-    if (!g_recoveryRunning.compare_exchange_strong(
-        expected, true))
+    if (!g_recoveryRunning.compare_exchange_strong(expected, true))
     {
-        AOILogger::Error("Recovery is already running.");
+        AOILogger::Error("Recovery already running.");
 
         AOINetwork::SendLine(
             clientSocket,
@@ -56,7 +58,7 @@ void HandleClient(SOCKET clientSocket)
         return;
     }
 
-    // RAII-style reset to avoid leaving the server busy.
+    // Tự động reset trạng thái khi kết thúc
     struct RecoveryGuard
     {
         ~RecoveryGuard()
@@ -65,16 +67,17 @@ void HandleClient(SOCKET clientSocket)
         }
     } guard;
 
-    if (AOIConfig::SIMULATION_MODE)
+    try
     {
-        AOILogger::Simulation("Close all");
+        // STEP 1: Close all
+        if (AOIConfig::SIMULATION_MODE)
+        {
+            AOILogger::Simulation("CLICK: Close all");
+        }
 
+        // STEP 2: Wait 10 seconds
         AOILogger::Info(
-            "Waiting " +
-            std::to_string(
-                AOIConfig::CLOSE_ALL_WAIT_SECONDS
-            ) +
-            " seconds..."
+            "Waiting 10 seconds before Launch..."
         );
 
         std::this_thread::sleep_for(
@@ -83,18 +86,36 @@ void HandleClient(SOCKET clientSocket)
             )
         );
 
-        AOILogger::Simulation("Launch");
-    }
+        // STEP 3: Launch
+        if (AOIConfig::SIMULATION_MODE)
+        {
+            AOILogger::Simulation("CLICK: Launch");
+        }
 
-    if (!AOINetwork::SendLine(
-        clientSocket,
-        "LAUNCH_OK"))
-    {
-        AOILogger::Error("Failed to send confirmation.");
+        // STEP 4: Notify client
+        if (!AOINetwork::SendLine(
+            clientSocket,
+            "LAUNCH_OK"))
+        {
+            AOILogger::Error(
+                "Failed to notify client."
+            );
+        }
+        else
+        {
+            AOILogger::Info(
+                "Launch completed. Client notified."
+            );
+        }
     }
-    else
+    catch (...)
     {
-        AOILogger::Info("Recovery command completed.");
+        AOILogger::Error("Recovery exception.");
+
+        AOINetwork::SendLine(
+            clientSocket,
+            "RECOVERY_FAILED"
+        );
     }
 
     closesocket(clientSocket);
@@ -118,7 +139,7 @@ int main()
 
     if (serverSocket == INVALID_SOCKET)
     {
-        AOILogger::Error("Cannot create server socket.");
+        AOILogger::Error("Cannot create socket.");
         WSACleanup();
         return 1;
     }
@@ -138,7 +159,7 @@ int main()
         sizeof(serverAddress)
     ) == SOCKET_ERROR)
     {
-        AOILogger::Error("Bind failed. Port may be in use.");
+        AOILogger::Error("Bind failed.");
 
         closesocket(serverSocket);
         WSACleanup();
@@ -146,7 +167,10 @@ int main()
         return 1;
     }
 
-    if (listen(serverSocket, SOMAXCONN) == SOCKET_ERROR)
+    if (listen(
+        serverSocket,
+        SOMAXCONN
+    ) == SOCKET_ERROR)
     {
         AOILogger::Error("Listen failed.");
 
@@ -158,10 +182,7 @@ int main()
 
     AOILogger::Info("==============================");
     AOILogger::Info("AOI RECOVERY SERVER");
-    AOILogger::Info(
-        "Port: " +
-        std::to_string(AOIConfig::SERVER_PORT)
-    );
+    AOILogger::Info("Port: 8765");
     AOILogger::Info("Status: WAITING FOR CLIENT");
     AOILogger::Info("==============================");
 
@@ -179,7 +200,6 @@ int main()
             continue;
         }
 
-        // Sequential handling: one client at a time.
         HandleClient(clientSocket);
     }
 
