@@ -17,11 +17,17 @@
 
 std::atomic<bool> g_recoveryRunning(false);
 
+void WaitSeconds(int seconds)
+{
+    std::this_thread::sleep_for(
+        std::chrono::seconds(seconds)
+    );
+}
+
 void HandleClient(SOCKET clientSocket)
 {
     std::string command;
 
-    // Nhận lệnh từ máy dưới
     if (!AOINetwork::ReceiveLine(clientSocket, command))
     {
         AOILogger::Error("Failed to receive command.");
@@ -29,7 +35,7 @@ void HandleClient(SOCKET clientSocket)
         return;
     }
 
-    AOILogger::Info("Received: " + command);
+    AOILogger::Info("Received command: " + command);
 
     if (command != "RECOVER")
     {
@@ -42,7 +48,6 @@ void HandleClient(SOCKET clientSocket)
         return;
     }
 
-    // Chống chạy recovery trùng
     bool expected = false;
 
     if (!g_recoveryRunning.compare_exchange_strong(expected, true))
@@ -58,7 +63,6 @@ void HandleClient(SOCKET clientSocket)
         return;
     }
 
-    // Tự động reset trạng thái khi kết thúc
     struct RecoveryGuard
     {
         ~RecoveryGuard()
@@ -67,54 +71,46 @@ void HandleClient(SOCKET clientSocket)
         }
     } guard;
 
-    try
-    {
-        // STEP 1: Close all
-        if (AOIConfig::SIMULATION_MODE)
-        {
-            AOILogger::Simulation("CLICK: Close all");
-        }
+    // STEP 1: Close All
+    AOILogger::Simulation("CLICK: Close All");
 
-        // STEP 2: Wait 10 seconds
+    // STEP 2: Wait for popup
+    AOILogger::Info(
+        "Waiting for confirmation popup..."
+    );
+
+    WaitSeconds(AOIConfig::POPUP_WAIT_SECONDS);
+
+    // STEP 3: Click Yes
+    AOILogger::Simulation(
+        "POPUP DETECTED: Confirmation dialog"
+    );
+
+    AOILogger::Simulation("CLICK: Yes");
+
+    // STEP 4: Wait 10 seconds
+    AOILogger::Info(
+        "Waiting 10 seconds after confirmation..."
+    );
+
+    WaitSeconds(AOIConfig::CLOSE_ALL_WAIT_SECONDS);
+
+    // STEP 5: Launch
+    AOILogger::Simulation("CLICK: Launch");
+
+    // STEP 6: Notify Client
+    if (AOINetwork::SendLine(
+        clientSocket,
+        "LAUNCH_OK"))
+    {
         AOILogger::Info(
-            "Waiting 10 seconds before Launch..."
+            "Launch completed. Client notified."
         );
-
-        std::this_thread::sleep_for(
-            std::chrono::seconds(
-                AOIConfig::CLOSE_ALL_WAIT_SECONDS
-            )
-        );
-
-        // STEP 3: Launch
-        if (AOIConfig::SIMULATION_MODE)
-        {
-            AOILogger::Simulation("CLICK: Launch");
-        }
-
-        // STEP 4: Notify client
-        if (!AOINetwork::SendLine(
-            clientSocket,
-            "LAUNCH_OK"))
-        {
-            AOILogger::Error(
-                "Failed to notify client."
-            );
-        }
-        else
-        {
-            AOILogger::Info(
-                "Launch completed. Client notified."
-            );
-        }
     }
-    catch (...)
+    else
     {
-        AOILogger::Error("Recovery exception.");
-
-        AOINetwork::SendLine(
-            clientSocket,
-            "RECOVERY_FAILED"
+        AOILogger::Error(
+            "Failed to notify client."
         );
     }
 
@@ -147,10 +143,7 @@ int main()
     sockaddr_in serverAddress{};
 
     serverAddress.sin_family = AF_INET;
-    serverAddress.sin_port = htons(
-        AOIConfig::SERVER_PORT
-    );
-
+    serverAddress.sin_port = htons(AOIConfig::SERVER_PORT);
     serverAddress.sin_addr.s_addr = INADDR_ANY;
 
     if (bind(
@@ -167,10 +160,7 @@ int main()
         return 1;
     }
 
-    if (listen(
-        serverSocket,
-        SOMAXCONN
-    ) == SOCKET_ERROR)
+    if (listen(serverSocket, SOMAXCONN) == SOCKET_ERROR)
     {
         AOILogger::Error("Listen failed.");
 

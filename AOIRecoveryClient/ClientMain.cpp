@@ -33,10 +33,7 @@ bool ConnectToServer(
     sockaddr_in serverAddress{};
 
     serverAddress.sin_family = AF_INET;
-
-    serverAddress.sin_port = htons(
-        AOIConfig::SERVER_PORT
-    );
+    serverAddress.sin_port = htons(AOIConfig::SERVER_PORT);
 
     if (InetPtonA(
         AF_INET,
@@ -49,8 +46,7 @@ bool ConnectToServer(
     }
 
     AOILogger::Info(
-        "Connecting to server " +
-        std::string(serverIP)
+        "Connecting to server " + std::string(serverIP)
     );
 
     if (connect(
@@ -102,8 +98,7 @@ int main(int argc, char* argv[])
         return 1;
     }
 
-    // STEP 1: Detect Grab Timeout
-    std::cout << "\n";
+    // STEP 1: Simulate Grab Timeout
     AOILogger::Info(
         "Waiting for Grab Timeout simulation..."
     );
@@ -113,20 +108,13 @@ int main(int argc, char* argv[])
 
     std::cin.get();
 
-    // STEP 2: Reset first
-    if (AOIConfig::SIMULATION_MODE)
-    {
-        AOILogger::Simulation(
-            "CLICK: Reset Grab Timeout"
-        );
-    }
+    // STEP 2: Reset
+    AOILogger::Simulation("CLICK: Reset Grab Timeout");
 
-    // STEP 3: Send recovery command
+    // STEP 3: Send command
     AOILogger::Info("Sending RECOVER command...");
 
-    if (!AOINetwork::SendLine(
-        clientSocket,
-        "RECOVER"))
+    if (!AOINetwork::SendLine(clientSocket, "RECOVER"))
     {
         AOILogger::Error("Send failed.");
 
@@ -136,16 +124,14 @@ int main(int argc, char* argv[])
         return 1;
     }
 
-    // STEP 4: Wait for server
+    // STEP 4: Wait for Launch confirmation
     std::string response;
 
     AOILogger::Info(
-        "Waiting for server to complete Launch..."
+        "Waiting for server to complete recovery..."
     );
 
-    if (!AOINetwork::ReceiveLine(
-        clientSocket,
-        response))
+    if (!AOINetwork::ReceiveLine(clientSocket, response))
     {
         AOILogger::Error("No response from server.");
 
@@ -180,13 +166,8 @@ int main(int argc, char* argv[])
         )
     );
 
-    // STEP 6: Start AOI
-    if (AOIConfig::SIMULATION_MODE)
-    {
-        AOILogger::Simulation(
-            "CLICK: Start AOI"
-        );
-    }
+    // STEP 6: Start
+    AOILogger::Simulation("CLICK: Start AOI");
 
     AOILogger::Info(
         "Recovery simulation completed."
