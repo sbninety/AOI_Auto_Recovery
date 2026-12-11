@@ -1,4 +1,4 @@
-#define WIN32_LEAN_AND_MEAN
+﻿#define WIN32_LEAN_AND_MEAN
 
 #include <winsock2.h>
 #include <ws2tcpip.h>
@@ -11,6 +11,7 @@
 #include "../Common/Config.h"
 #include "../Common/Network.h"
 #include "../Common/Logger.h"
+#include "AoiReset.h"
 
 #pragma comment(lib, "Ws2_32.lib")
 
@@ -59,8 +60,7 @@ bool ConnectToServer(
         return false;
     }
 
-    AOILogger::Info("Connected successfully.");
-
+    AOILogger::Info("Connected to server.");
     return true;
 }
 
@@ -68,8 +68,6 @@ int main(int argc, char* argv[])
 {
     if (argc < 2)
     {
-        AOILogger::Error("Missing server IP.");
-
         std::cout
             << "Usage: AOIRecoveryClient.exe SERVER_IP\n";
 
@@ -77,7 +75,7 @@ int main(int argc, char* argv[])
         return 1;
     }
 
-    WSADATA wsaData;
+    WSADATA wsaData{};
 
     if (WSAStartup(MAKEWORD(2, 2), &wsaData) != 0)
     {
@@ -94,41 +92,53 @@ int main(int argc, char* argv[])
 
         WSACleanup();
         system("pause");
-
         return 1;
     }
 
-    // STEP 1: Simulate Grab Timeout
-    AOILogger::Info(
-        "Waiting for Grab Timeout simulation..."
-    );
+    // Hiện tại dùng Enter để mô phỏng tín hiệu phát hiện lỗi.
+    AOILogger::Info("Waiting for Grab Timeout...");
 
     std::cout
-        << "Press ENTER to simulate Grab Timeout.\n";
+        << "Press ENTER when Grab Timeout appears.\n";
 
     std::cin.get();
 
-    // STEP 2: Reset
-    AOILogger::Simulation("CLICK: Reset Grab Timeout");
+    // STEP 1: Tìm đúng popup và nhấn RESET.
+    AOILogger::Info(
+        "Searching for Vision 1 Grab Timeout..."
+    );
 
-    // STEP 3: Send command
+    if (!AOIReset::ClickReset())
+    {
+        AOILogger::Error(
+            "Cannot detect or click Grab Timeout RESET."
+        );
+
+        closesocket(clientSocket);
+        WSACleanup();
+        system("pause");
+        return 1;
+    }
+
+    AOILogger::Info("RESET clicked successfully.");
+
+    // STEP 2: Chỉ gửi RECOVER sau khi Reset thành công.
     AOILogger::Info("Sending RECOVER command...");
 
     if (!AOINetwork::SendLine(clientSocket, "RECOVER"))
     {
-        AOILogger::Error("Send failed.");
+        AOILogger::Error("Failed to send RECOVER.");
 
         closesocket(clientSocket);
         WSACleanup();
-
         return 1;
     }
 
-    // STEP 4: Wait for Launch confirmation
+    // STEP 3: Chờ Server hoàn tất Launch.
     std::string response;
 
     AOILogger::Info(
-        "Waiting for server to complete recovery..."
+        "Waiting for server Launch confirmation..."
     );
 
     if (!AOINetwork::ReceiveLine(clientSocket, response))
@@ -137,7 +147,6 @@ int main(int argc, char* argv[])
 
         closesocket(clientSocket);
         WSACleanup();
-
         return 1;
     }
 
@@ -149,16 +158,13 @@ int main(int argc, char* argv[])
 
         closesocket(clientSocket);
         WSACleanup();
-
         return 1;
     }
 
     AOILogger::Info("Server confirmed Launch.");
 
-    // STEP 5: Wait 20 seconds
-    AOILogger::Info(
-        "Waiting 20 seconds before Start..."
-    );
+    // STEP 4: Chờ 20 giây.
+    AOILogger::Info("Waiting 20 seconds before Start...");
 
     std::this_thread::sleep_for(
         std::chrono::seconds(
@@ -166,17 +172,12 @@ int main(int argc, char* argv[])
         )
     );
 
-    // STEP 6: Start
-    AOILogger::Simulation("CLICK: Start AOI");
-
-    AOILogger::Info(
-        "Recovery simulation completed."
-    );
+    // STEP 5: Phần Start sẽ tích hợp ở bước tiếp theo.
+    AOILogger::Simulation("START action is not implemented yet.");
 
     closesocket(clientSocket);
     WSACleanup();
 
     system("pause");
-
     return 0;
 }
