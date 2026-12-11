@@ -29,5 +29,11 @@
     <ClInclude Include="..\Common\Network.h">
       <Filter>Header Files</Filter>
     </ClInclude>
+    <ClInclude Include="AoiReset.h">
+      <Filter>Header Files</Filter>
+    </ClInclude>
+  </ItemGroup>
+  <ItemGroup>
+    <None Include="packages.config" />
   </ItemGroup>
 </Project>
