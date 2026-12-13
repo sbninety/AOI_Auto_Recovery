@@ -13,6 +13,12 @@ namespace AOIConfig
     // Chờ sau Launch
     constexpr int LAUNCH_WAIT_SECONDS = 20;
 
+    // Khoảng nghỉ giữa hai lần quét popup
+    constexpr int CLIENT_MONITOR_INTERVAL_MS = 700;
+
+    // Chờ AOI xử lý sau khi nhấn RESET
+    constexpr int POPUP_CLICK_COOLDOWN_MS = 1500;
+
     // Chế độ mô phỏng
     constexpr bool SIMULATION_MODE = true;
 }

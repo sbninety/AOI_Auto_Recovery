@@ -150,6 +150,7 @@
     <ClInclude Include="..\Common\Logger.h" />
     <ClInclude Include="..\Common\Network.h" />
     <ClInclude Include="AoiReset.h" />
+    <ClInclude Include="F4XAutomation.h" />
   </ItemGroup>
   <ItemGroup>
     <None Include="packages.config" />

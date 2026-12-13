@@ -560,11 +560,11 @@ namespace AOIReset
             sizeof(INPUT)) == 2;
     }
 
-    inline bool ClickReset()
+    inline bool ClickReset(bool requireAllowedCode = true)
     {
-        std::cout
+        /*std::cout
             << "\n[INFO] Starting AOI RESET detection..."
-            << std::endl;
+            << std::endl;*/
 
         if (!InitializeOcr())
         {
@@ -577,9 +577,9 @@ namespace AOIReset
 
         ImageData screen;
 
-        std::cout
+        /*std::cout
             << "[INFO] Capturing screen..."
-            << std::endl;
+            << std::endl;*/
 
         if (!CaptureScreen(screen))
         {
@@ -590,10 +590,10 @@ namespace AOIReset
             return false;
         }
 
-        std::cout
+        /*std::cout
             << "[DEBUG] Screen: "
             << screen.width << "x" << screen.height
-            << std::endl;
+            << std::endl;*/
 
         if (screen.width != 1600 ||
             screen.height != 900)
@@ -603,18 +603,18 @@ namespace AOIReset
                 << std::endl;
         }
 
-        std::cout
+        /*std::cout
             << "[INFO] Searching red popups..."
-            << std::endl;
+            << std::endl;*/
 
         std::vector<PopupRect> popups =
             FindTimeoutPopups(screen);
 
         if (popups.empty())
         {
-            std::cout
+            /*std::cout
                 << "[INFO] No red popup found."
-                << std::endl;
+                << std::endl;*/
 
             return false;
         }
@@ -642,6 +642,22 @@ namespace AOIReset
                 << " -> "
                 << popup.right << "," << popup.bottom
                 << std::endl;
+
+            if (!requireAllowedCode)
+            {
+                const int clickX =
+                    popup.left + static_cast<int>(popup.Width() * 0.735);
+
+                const int clickY =
+                    popup.top + static_cast<int>(popup.Height() * 0.813);
+
+                std::cout
+                    << "[Info] Additional popup detected. Clicking RESET without OCR."
+                    << std::endl;
+
+                ClickAt(clickX, clickY);
+                return true;
+            }
 
             std::string ocrText;
 
