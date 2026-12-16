@@ -1,370 +1,248 @@
 ﻿#pragma once
 
 #include <windows.h>
-#include <UIAutomation.h>
-#include <string>
-#include <algorithm>
-#include <cwctype>
-
-#pragma comment(lib, "Uiautomationcore.lib")
-#pragma comment(lib, "Ole32.lib")
-#pragma comment(lib, "OleAut32.lib")
+#include <iostream>
+#include <vector>
 
 namespace F4XAutomation
 {
     // ========================================================
-    // STRING HELPERS
+    // CONFIGURATION
     // ========================================================
 
-    inline std::wstring ToLower(std::wstring value)
-    {
-        std::transform(
-            value.begin(),
-            value.end(),
-            value.begin(),
-            [](wchar_t c)
-            {
-                return static_cast<wchar_t>(towlower(c));
-            }
-        );
+    constexpr int SCREEN_WIDTH = 1600;
+    constexpr int SCREEN_HEIGHT = 900;
 
-        return value;
-    }
+    // Vùng nút Start theo ảnh mẫu
+    constexpr int START_LEFT = 5;
+    constexpr int START_TOP = 347;
+    constexpr int START_RIGHT = 140;
+    constexpr int START_BOTTOM = 437;
 
-    inline bool ContainsF4X(const std::wstring& value)
-    {
-        return ToLower(value).find(L"f4x") != std::wstring::npos;
-    }
+    // Vùng biểu tượng Play màu xanh
+    constexpr int ICON_LEFT = 45;
+    constexpr int ICON_TOP = 355;
+    constexpr int ICON_RIGHT = 100;
+    constexpr int ICON_BOTTOM = 400;
+
+    // Tọa độ click nằm bên trong nút Start
+    constexpr int START_CLICK_X = 72;
+    constexpr int START_CLICK_Y = 392;
+
+    // Số pixel xanh tối thiểu để xác nhận biểu tượng
+    constexpr int MIN_BLUE_PIXELS = 35;
 
     // ========================================================
-    // GET PROCESS PATH
+    // CAPTURE SCREEN
     // ========================================================
 
-    inline bool GetProcessImagePath(
-        DWORD processId,
-        std::wstring& path)
+    inline bool CaptureScreen(
+        HDC& memoryDC,
+        HBITMAP& bitmap,
+        HGDIOBJ& oldBitmap)
     {
-        path.clear();
+        HDC screenDC = GetDC(nullptr);
 
-        HANDLE process = OpenProcess(
-            PROCESS_QUERY_LIMITED_INFORMATION,
-            FALSE,
-            processId
-        );
-
-        if (!process)
+        if (!screenDC)
             return false;
 
-        wchar_t buffer[MAX_PATH] = {};
-        DWORD size = MAX_PATH;
+        memoryDC = CreateCompatibleDC(screenDC);
 
-        BOOL result = QueryFullProcessImageNameW(
-            process,
-            0,
-            buffer,
-            &size
+        bitmap = CreateCompatibleBitmap(
+            screenDC,
+            SCREEN_WIDTH,
+            SCREEN_HEIGHT
         );
 
-        CloseHandle(process);
-
-        if (!result)
-            return false;
-
-        path.assign(buffer, size);
-
-        return true;
-    }
-
-    // ========================================================
-    // FIND F4X WINDOW
-    // ========================================================
-
-    struct WindowSearch
-    {
-        HWND hwnd = nullptr;
-    };
-
-    inline BOOL CALLBACK FindF4XWindowProc(
-        HWND hwnd,
-        LPARAM lParam)
-    {
-        WindowSearch* search =
-            reinterpret_cast<WindowSearch*>(lParam);
-
-        if (!IsWindowVisible(hwnd))
-            return TRUE;
-
-        wchar_t title[512] = {};
-
-        GetWindowTextW(
-            hwnd,
-            title,
-            512
-        );
-
-        DWORD processId = 0;
-
-        GetWindowThreadProcessId(
-            hwnd,
-            &processId
-        );
-
-        std::wstring processPath;
-
-        bool processMatches =
-            GetProcessImagePath(processId, processPath) &&
-            ContainsF4X(processPath);
-
-        if (ContainsF4X(title) || processMatches)
+        if (!memoryDC || !bitmap)
         {
-            search->hwnd = hwnd;
-            return FALSE;
+            if (memoryDC)
+                DeleteDC(memoryDC);
+
+            if (bitmap)
+                DeleteObject(bitmap);
+
+            ReleaseDC(nullptr, screenDC);
+            return false;
         }
 
-        return TRUE;
-    }
+        oldBitmap = SelectObject(memoryDC, bitmap);
 
-    inline HWND FindF4XWindow()
-    {
-        WindowSearch search;
-
-        EnumWindows(
-            FindF4XWindowProc,
-            reinterpret_cast<LPARAM>(&search)
+        BOOL result = BitBlt(
+            memoryDC,
+            0,
+            0,
+            SCREEN_WIDTH,
+            SCREEN_HEIGHT,
+            screenDC,
+            0,
+            0,
+            SRCCOPY | CAPTUREBLT
         );
 
-        return search.hwnd;
+        ReleaseDC(nullptr, screenDC);
+
+        return result != FALSE;
     }
 
     // ========================================================
-    // CLICK START USING WINDOWS UI AUTOMATION
+    // DETECT BLUE PLAY ICON
+    // ========================================================
+
+    inline bool IsBluePixel(COLORREF color)
+    {
+        int r = GetRValue(color);
+        int g = GetGValue(color);
+        int b = GetBValue(color);
+
+        // Đặc trưng màu xanh của biểu tượng Play
+        return
+            b > 130 &&
+            b > r * 1.25 &&
+            b > g * 1.05 &&
+            g > 35;
+    }
+
+    inline bool DetectStartIcon(HDC memoryDC)
+    {
+        int bluePixels = 0;
+
+        for (int y = ICON_TOP; y < ICON_BOTTOM; y++)
+        {
+            for (int x = ICON_LEFT; x < ICON_RIGHT; x++)
+            {
+                COLORREF color = GetPixel(
+                    memoryDC,
+                    x,
+                    y
+                );
+
+                if (color == CLR_INVALID)
+                    continue;
+
+                if (IsBluePixel(color))
+                    bluePixels++;
+            }
+        }
+
+        std::cout
+            << "[DEBUG] Start icon blue pixels: "
+            << bluePixels
+            << std::endl;
+
+        return bluePixels >= MIN_BLUE_PIXELS;
+    }
+
+    // ========================================================
+    // CLICK START
     // ========================================================
 
     inline bool ClickStart()
     {
-        HRESULT comResult = CoInitializeEx(
-            nullptr,
-            COINIT_APARTMENTTHREADED
+        std::cout
+            << "[INFO] Starting F4X Start image detection..."
+            << std::endl;
+
+        // ----------------------------------------------------
+        // Verify desktop resolution
+        // ----------------------------------------------------
+
+        int screenWidth = GetSystemMetrics(SM_CXSCREEN);
+        int screenHeight = GetSystemMetrics(SM_CYSCREEN);
+
+        if (screenWidth != SCREEN_WIDTH ||
+            screenHeight != SCREEN_HEIGHT)
+        {
+            std::cout
+                << "[ERROR] Screen resolution mismatch."
+                << std::endl;
+
+            return false;
+        }
+
+        // ----------------------------------------------------
+        // Capture screen
+        // ----------------------------------------------------
+
+        HDC memoryDC = nullptr;
+        HBITMAP bitmap = nullptr;
+        HGDIOBJ oldBitmap = nullptr;
+
+        if (!CaptureScreen(
+            memoryDC,
+            bitmap,
+            oldBitmap
+        ))
+        {
+            std::cout
+                << "[ERROR] Screen capture failed."
+                << std::endl;
+
+            return false;
+        }
+
+        // ----------------------------------------------------
+        // Detect Start icon
+        // ----------------------------------------------------
+
+        bool detected = DetectStartIcon(memoryDC);
+
+        SelectObject(memoryDC, oldBitmap);
+
+        DeleteObject(bitmap);
+        DeleteDC(memoryDC);
+
+        if (!detected)
+        {
+            std::cout
+                << "[ERROR] Start button not recognized."
+                << std::endl;
+
+            return false;
+        }
+
+        std::cout
+            << "[SUCCESS] Start icon detected."
+            << std::endl;
+
+        // ----------------------------------------------------
+        // Click only after successful detection
+        // ----------------------------------------------------
+
+        SetCursorPos(
+            START_CLICK_X,
+            START_CLICK_Y
         );
-
-        bool mustUninitialize = SUCCEEDED(comResult);
-
-        if (FAILED(comResult) &&
-            comResult != RPC_E_CHANGED_MODE)
-        {
-            return false;
-        }
-
-        // ----------------------------------------------------
-        // Initialize UI Automation
-        // ----------------------------------------------------
-
-        IUIAutomation* automation = nullptr;
-
-        HRESULT hr = CoCreateInstance(
-            CLSID_CUIAutomation,
-            nullptr,
-            CLSCTX_INPROC_SERVER,
-            IID_PPV_ARGS(&automation)
-        );
-
-        if (FAILED(hr) || !automation)
-        {
-            if (mustUninitialize)
-                CoUninitialize();
-
-            return false;
-        }
-
-        bool clicked = false;
-
-        // ----------------------------------------------------
-        // Find F4X window
-        // ----------------------------------------------------
-
-        HWND hwnd = FindF4XWindow();
-
-        if (!hwnd)
-        {
-            automation->Release();
-
-            if (mustUninitialize)
-                CoUninitialize();
-
-            return false;
-        }
-
-        // ----------------------------------------------------
-        // Activate F4X
-        // ----------------------------------------------------
-
-        ShowWindow(hwnd, SW_RESTORE);
-
-        SetForegroundWindow(hwnd);
 
         Sleep(200);
 
-        // ----------------------------------------------------
-        // Get UI Automation root element
-        // ----------------------------------------------------
+        INPUT inputs[2] = {};
 
-        IUIAutomationElement* root = nullptr;
+        inputs[0].type = INPUT_MOUSE;
+        inputs[0].mi.dwFlags = MOUSEEVENTF_LEFTDOWN;
 
-        hr = automation->ElementFromHandle(
-            hwnd,
-            &root
+        inputs[1].type = INPUT_MOUSE;
+        inputs[1].mi.dwFlags = MOUSEEVENTF_LEFTUP;
+
+        UINT result = SendInput(
+            2,
+            inputs,
+            sizeof(INPUT)
         );
 
-        if (SUCCEEDED(hr) && root)
+        if (result != 2)
         {
-            // ------------------------------------------------
-            // Condition 1: ControlType = Button
-            // ------------------------------------------------
+            std::cout
+                << "[ERROR] Start click failed."
+                << std::endl;
 
-            VARIANT typeValue;
-
-            VariantInit(&typeValue);
-
-            typeValue.vt = VT_I4;
-            typeValue.lVal = UIA_ButtonControlTypeId;
-
-            IUIAutomationCondition* typeCondition = nullptr;
-
-            HRESULT typeHr =
-                automation->CreatePropertyCondition(
-                    UIA_ControlTypePropertyId,
-                    typeValue,
-                    &typeCondition
-                );
-
-            // ------------------------------------------------
-            // Condition 2: Name = Start
-            // ------------------------------------------------
-
-            VARIANT nameValue;
-
-            VariantInit(&nameValue);
-
-            nameValue.vt = VT_BSTR;
-            nameValue.bstrVal = SysAllocString(L"Start");
-
-            IUIAutomationCondition* nameCondition = nullptr;
-
-            HRESULT nameHr =
-                automation->CreatePropertyCondition(
-                    UIA_NamePropertyId,
-                    nameValue,
-                    &nameCondition
-                );
-
-            // ------------------------------------------------
-            // Combine both conditions
-            // ------------------------------------------------
-
-            IUIAutomationCondition* exactCondition = nullptr;
-
-            if (SUCCEEDED(typeHr) && SUCCEEDED(nameHr))
-            {
-                automation->CreateAndCondition(
-                    typeCondition,
-                    nameCondition,
-                    &exactCondition
-                );
-            }
-
-            // ------------------------------------------------
-            // Search Start button
-            // ------------------------------------------------
-
-            IUIAutomationElementArray* matches = nullptr;
-
-            if (exactCondition)
-            {
-                hr = root->FindAll(
-                    TreeScope_Subtree,
-                    exactCondition,
-                    &matches
-                );
-            }
-
-            if (SUCCEEDED(hr) && matches)
-            {
-                int count = 0;
-
-                matches->get_Length(&count);
-
-                // Chỉ xử lý khi tìm thấy duy nhất một nút Start.
-                if (count == 1)
-                {
-                    IUIAutomationElement* button = nullptr;
-
-                    if (SUCCEEDED(matches->GetElement(
-                        0,
-                        &button
-                    )) && button)
-                    {
-                        BOOL enabled = FALSE;
-
-                        button->get_CurrentIsEnabled(
-                            &enabled
-                        );
-
-                        if (enabled)
-                        {
-                            // --------------------------------
-                            // Invoke Start button
-                            // --------------------------------
-
-                            IUIAutomationInvokePattern* invoke = nullptr;
-
-                            HRESULT invokeHr =
-                                button->GetCurrentPatternAs(
-                                    UIA_InvokePatternId,
-                                    IID_PPV_ARGS(&invoke)
-                                );
-
-                            if (SUCCEEDED(invokeHr) && invoke)
-                            {
-                                clicked = SUCCEEDED(
-                                    invoke->Invoke()
-                                );
-
-                                invoke->Release();
-                            }
-                        }
-
-                        button->Release();
-                    }
-                }
-            }
-
-            // ------------------------------------------------
-            // Release resources
-            // ------------------------------------------------
-
-            if (matches)
-                matches->Release();
-
-            if (exactCondition)
-                exactCondition->Release();
-
-            if (nameCondition)
-                nameCondition->Release();
-
-            if (typeCondition)
-                typeCondition->Release();
-
-            VariantClear(&nameValue);
-            VariantClear(&typeValue);
-
-            root->Release();
+            return false;
         }
 
-        automation->Release();
+        std::cout
+            << "[SUCCESS] F4X Start clicked."
+            << std::endl;
 
-        if (mustUninitialize)
-            CoUninitialize();
-
-        return clicked;
+        return true;
     }
 }
