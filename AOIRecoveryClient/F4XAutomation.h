@@ -1,45 +1,50 @@
 ﻿#pragma once
 
 #include <windows.h>
+#include <UIAutomation.h>
 #include <string>
 #include <algorithm>
 #include <cwctype>
 
+#pragma comment(lib, "Uiautomationcore.lib")
+#pragma comment(lib, "Ole32.lib")
+#pragma comment(lib, "OleAut32.lib")
+
 namespace F4XAutomation
 {
-    // Tìm cửa sổ F4X theo tiêu đề hoặc tên tiến trình.
-    struct WindowSearchData
-    {
-        HWND result;
-    };
+    // ========================================================
+    // STRING HELPERS
+    // ========================================================
 
-    inline bool ContainsIgnoreCase(
-        const std::wstring& source,
-        const std::wstring& keyword)
+    inline std::wstring ToLower(std::wstring value)
     {
-        std::wstring a = source;
-        std::wstring b = keyword;
-
         std::transform(
-            a.begin(), a.end(), a.begin(),
-            [](wchar_t c) { return static_cast<wchar_t>(std::towlower(c)); }
+            value.begin(),
+            value.end(),
+            value.begin(),
+            [](wchar_t c)
+            {
+                return static_cast<wchar_t>(towlower(c));
+            }
         );
 
-        std::transform(
-            b.begin(), b.end(), b.begin(),
-            [](wchar_t c) { return static_cast<wchar_t>(std::towlower(c)); }
-        );
-
-        return a.find(b) != std::wstring::npos;
+        return value;
     }
 
-    inline bool IsF4XProcess(HWND hwnd)
+    inline bool ContainsF4X(const std::wstring& value)
     {
-        DWORD processId = 0;
-        GetWindowThreadProcessId(hwnd, &processId);
+        return ToLower(value).find(L"f4x") != std::wstring::npos;
+    }
 
-        if (processId == 0)
-            return false;
+    // ========================================================
+    // GET PROCESS PATH
+    // ========================================================
+
+    inline bool GetProcessImagePath(
+        DWORD processId,
+        std::wstring& path)
+    {
+        path.clear();
 
         HANDLE process = OpenProcess(
             PROCESS_QUERY_LIMITED_INFORMATION,
@@ -50,59 +55,69 @@ namespace F4XAutomation
         if (!process)
             return false;
 
-        wchar_t path[MAX_PATH] = {};
+        wchar_t buffer[MAX_PATH] = {};
+        DWORD size = MAX_PATH;
 
-        DWORD pathLength = MAX_PATH;
-
-        bool success = QueryFullProcessImageNameW(
+        BOOL result = QueryFullProcessImageNameW(
             process,
             0,
-            path,
-            &pathLength
-        ) != FALSE;
+            buffer,
+            &size
+        );
 
         CloseHandle(process);
 
-        if (!success)
+        if (!result)
             return false;
 
-        std::wstring processPath(path, pathLength);
+        path.assign(buffer, size);
 
-        const size_t separator = processPath.find_last_of(L"\\/");
-
-        std::wstring fileName =
-            separator == std::wstring::npos
-            ? processPath
-            : processPath.substr(separator + 1);
-
-        return ContainsIgnoreCase(fileName, L"F4X");
+        return true;
     }
 
-    inline BOOL CALLBACK EnumWindowsProc(
+    // ========================================================
+    // FIND F4X WINDOW
+    // ========================================================
+
+    struct WindowSearch
+    {
+        HWND hwnd = nullptr;
+    };
+
+    inline BOOL CALLBACK FindF4XWindowProc(
         HWND hwnd,
         LPARAM lParam)
     {
-        WindowSearchData* data =
-            reinterpret_cast<WindowSearchData*>(lParam);
+        WindowSearch* search =
+            reinterpret_cast<WindowSearch*>(lParam);
 
         if (!IsWindowVisible(hwnd))
             return TRUE;
 
         wchar_t title[512] = {};
 
-        GetWindowTextW(hwnd, title, 512);
+        GetWindowTextW(
+            hwnd,
+            title,
+            512
+        );
 
-        const std::wstring windowTitle(title);
+        DWORD processId = 0;
 
-        const bool titleMatches =
-            ContainsIgnoreCase(windowTitle, L"F4X");
+        GetWindowThreadProcessId(
+            hwnd,
+            &processId
+        );
 
-        const bool processMatches =
-            IsF4XProcess(hwnd);
+        std::wstring processPath;
 
-        if (titleMatches || processMatches)
+        bool processMatches =
+            GetProcessImagePath(processId, processPath) &&
+            ContainsF4X(processPath);
+
+        if (ContainsF4X(title) || processMatches)
         {
-            data->result = hwnd;
+            search->hwnd = hwnd;
             return FALSE;
         }
 
@@ -111,166 +126,245 @@ namespace F4XAutomation
 
     inline HWND FindF4XWindow()
     {
-        WindowSearchData data = {};
-        data.result = nullptr;
+        WindowSearch search;
 
         EnumWindows(
-            EnumWindowsProc,
-            reinterpret_cast<LPARAM>(&data)
+            FindF4XWindowProc,
+            reinterpret_cast<LPARAM>(&search)
         );
 
-        return data.result;
+        return search.hwnd;
     }
 
-    // Đưa cửa sổ F4X lên phía trước.
-    inline bool ActivateWindow(HWND hwnd)
-    {
-        if (!hwnd || !IsWindow(hwnd))
-            return false;
+    // ========================================================
+    // CLICK START USING WINDOWS UI AUTOMATION
+    // ========================================================
 
-        ShowWindow(hwnd, SW_RESTORE);
-
-        const DWORD currentThreadId =
-            GetCurrentThreadId();
-
-        const DWORD targetThreadId =
-            GetWindowThreadProcessId(hwnd, nullptr);
-
-        const HWND foregroundWindow =
-            GetForegroundWindow();
-
-        const DWORD foregroundThreadId =
-            foregroundWindow
-            ? GetWindowThreadProcessId(foregroundWindow, nullptr)
-            : 0;
-
-        if (foregroundThreadId != 0 &&
-            foregroundThreadId != currentThreadId)
-        {
-            AttachThreadInput(
-                currentThreadId,
-                foregroundThreadId,
-                TRUE
-            );
-        }
-
-        if (targetThreadId != 0 &&
-            targetThreadId != currentThreadId)
-        {
-            AttachThreadInput(
-                currentThreadId,
-                targetThreadId,
-                TRUE
-            );
-        }
-
-        SetForegroundWindow(hwnd);
-        BringWindowToTop(hwnd);
-        SetFocus(hwnd);
-
-        Sleep(300);
-
-        const bool activated =
-            GetForegroundWindow() == hwnd;
-
-        if (targetThreadId != 0 &&
-            targetThreadId != currentThreadId)
-        {
-            AttachThreadInput(
-                currentThreadId,
-                targetThreadId,
-                FALSE
-            );
-        }
-
-        if (foregroundThreadId != 0 &&
-            foregroundThreadId != currentThreadId)
-        {
-            AttachThreadInput(
-                currentThreadId,
-                foregroundThreadId,
-                FALSE
-            );
-        }
-
-        return activated;
-    }
-
-    // Click nút START dựa trên kích thước cửa sổ F4X.
     inline bool ClickStart()
     {
+        HRESULT comResult = CoInitializeEx(
+            nullptr,
+            COINIT_APARTMENTTHREADED
+        );
+
+        bool mustUninitialize = SUCCEEDED(comResult);
+
+        if (FAILED(comResult) &&
+            comResult != RPC_E_CHANGED_MODE)
+        {
+            return false;
+        }
+
+        // ----------------------------------------------------
+        // Initialize UI Automation
+        // ----------------------------------------------------
+
+        IUIAutomation* automation = nullptr;
+
+        HRESULT hr = CoCreateInstance(
+            CLSID_CUIAutomation,
+            nullptr,
+            CLSCTX_INPROC_SERVER,
+            IID_PPV_ARGS(&automation)
+        );
+
+        if (FAILED(hr) || !automation)
+        {
+            if (mustUninitialize)
+                CoUninitialize();
+
+            return false;
+        }
+
+        bool clicked = false;
+
+        // ----------------------------------------------------
+        // Find F4X window
+        // ----------------------------------------------------
+
         HWND hwnd = FindF4XWindow();
 
         if (!hwnd)
         {
+            automation->Release();
+
+            if (mustUninitialize)
+                CoUninitialize();
+
             return false;
         }
 
-        if (!ActivateWindow(hwnd))
-        {
-            return false;
-        }
+        // ----------------------------------------------------
+        // Activate F4X
+        // ----------------------------------------------------
 
-        RECT clientRect = {};
+        ShowWindow(hwnd, SW_RESTORE);
 
-        if (!GetClientRect(hwnd, &clientRect))
-        {
-            return false;
-        }
-
-        const int width =
-            clientRect.right - clientRect.left;
-
-        const int height =
-            clientRect.bottom - clientRect.top;
-
-        if (width <= 0 || height <= 0)
-        {
-            return false;
-        }
-
-        // Tọa độ tâm nút Start theo ảnh 1600x900.
-        const int clientX =
-            static_cast<int>(width * 0.045);
-
-        const int clientY =
-            static_cast<int>(height * 0.4355);
-
-        POINT screenPoint = {};
-        screenPoint.x = clientX;
-        screenPoint.y = clientY;
-
-        if (!ClientToScreen(hwnd, &screenPoint))
-        {
-            return false;
-        }
-
-        if (!SetCursorPos(screenPoint.x, screenPoint.y))
-        {
-            return false;
-        }
+        SetForegroundWindow(hwnd);
 
         Sleep(200);
 
-        INPUT inputs[2] = {};
+        // ----------------------------------------------------
+        // Get UI Automation root element
+        // ----------------------------------------------------
 
-        inputs[0].type = INPUT_MOUSE;
-        inputs[0].mi.dwFlags = MOUSEEVENTF_LEFTDOWN;
+        IUIAutomationElement* root = nullptr;
 
-        inputs[1].type = INPUT_MOUSE;
-        inputs[1].mi.dwFlags = MOUSEEVENTF_LEFTUP;
-
-        const UINT sent = SendInput(
-            2,
-            inputs,
-            sizeof(INPUT)
+        hr = automation->ElementFromHandle(
+            hwnd,
+            &root
         );
 
-        if (sent != 2)
+        if (SUCCEEDED(hr) && root)
         {
-            return false;
+            // ------------------------------------------------
+            // Condition 1: ControlType = Button
+            // ------------------------------------------------
+
+            VARIANT typeValue;
+
+            VariantInit(&typeValue);
+
+            typeValue.vt = VT_I4;
+            typeValue.lVal = UIA_ButtonControlTypeId;
+
+            IUIAutomationCondition* typeCondition = nullptr;
+
+            HRESULT typeHr =
+                automation->CreatePropertyCondition(
+                    UIA_ControlTypePropertyId,
+                    typeValue,
+                    &typeCondition
+                );
+
+            // ------------------------------------------------
+            // Condition 2: Name = Start
+            // ------------------------------------------------
+
+            VARIANT nameValue;
+
+            VariantInit(&nameValue);
+
+            nameValue.vt = VT_BSTR;
+            nameValue.bstrVal = SysAllocString(L"Start");
+
+            IUIAutomationCondition* nameCondition = nullptr;
+
+            HRESULT nameHr =
+                automation->CreatePropertyCondition(
+                    UIA_NamePropertyId,
+                    nameValue,
+                    &nameCondition
+                );
+
+            // ------------------------------------------------
+            // Combine both conditions
+            // ------------------------------------------------
+
+            IUIAutomationCondition* exactCondition = nullptr;
+
+            if (SUCCEEDED(typeHr) && SUCCEEDED(nameHr))
+            {
+                automation->CreateAndCondition(
+                    typeCondition,
+                    nameCondition,
+                    &exactCondition
+                );
+            }
+
+            // ------------------------------------------------
+            // Search Start button
+            // ------------------------------------------------
+
+            IUIAutomationElementArray* matches = nullptr;
+
+            if (exactCondition)
+            {
+                hr = root->FindAll(
+                    TreeScope_Subtree,
+                    exactCondition,
+                    &matches
+                );
+            }
+
+            if (SUCCEEDED(hr) && matches)
+            {
+                int count = 0;
+
+                matches->get_Length(&count);
+
+                // Chỉ xử lý khi tìm thấy duy nhất một nút Start.
+                if (count == 1)
+                {
+                    IUIAutomationElement* button = nullptr;
+
+                    if (SUCCEEDED(matches->GetElement(
+                        0,
+                        &button
+                    )) && button)
+                    {
+                        BOOL enabled = FALSE;
+
+                        button->get_CurrentIsEnabled(
+                            &enabled
+                        );
+
+                        if (enabled)
+                        {
+                            // --------------------------------
+                            // Invoke Start button
+                            // --------------------------------
+
+                            IUIAutomationInvokePattern* invoke = nullptr;
+
+                            HRESULT invokeHr =
+                                button->GetCurrentPatternAs(
+                                    UIA_InvokePatternId,
+                                    IID_PPV_ARGS(&invoke)
+                                );
+
+                            if (SUCCEEDED(invokeHr) && invoke)
+                            {
+                                clicked = SUCCEEDED(
+                                    invoke->Invoke()
+                                );
+
+                                invoke->Release();
+                            }
+                        }
+
+                        button->Release();
+                    }
+                }
+            }
+
+            // ------------------------------------------------
+            // Release resources
+            // ------------------------------------------------
+
+            if (matches)
+                matches->Release();
+
+            if (exactCondition)
+                exactCondition->Release();
+
+            if (nameCondition)
+                nameCondition->Release();
+
+            if (typeCondition)
+                typeCondition->Release();
+
+            VariantClear(&nameValue);
+            VariantClear(&typeValue);
+
+            root->Release();
         }
 
-        return true;
+        automation->Release();
+
+        if (mustUninitialize)
+            CoUninitialize();
+
+        return clicked;
     }
 }
