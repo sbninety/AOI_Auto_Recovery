@@ -12,6 +12,7 @@
 #include <atomic>
 #include <sstream>
 #include <iomanip>
+#include <mutex>
 
 #include "../Common/Config.h"
 #include "../Common/Network.h"
@@ -31,6 +32,7 @@ constexpr int IDC_LOG_EDIT = 1003;
 
 constexpr UINT WM_APP_LOG = WM_APP + 1;
 constexpr UINT WM_APP_SERVER_STOPPED = WM_APP + 2;
+constexpr UINT WM_APP_IP_UPDATED = WM_APP + 3;
 
 // Colors
 const COLORREF UI_COLOR_BACKGROUND = RGB(255, 255, 255);
@@ -72,6 +74,9 @@ float g_switchTarget = 0.0f;
 
 constexpr UINT_PTR SWITCH_TIMER_ID = 1;
 constexpr UINT SWITCH_TIMER_INTERVAL = 16;
+
+std::mutex g_ipMutex;
+std::wstring g_serverIP;
 
 // ============================================================
 // LOG CONVERSION
@@ -124,6 +129,64 @@ std::wstring ToWide(const std::string& text)
     result.resize(size - 1);
 
     return result;
+}
+
+// ============================================================
+// GET SERVER LAN IP
+// ============================================================
+
+std::wstring GetServerLocalIP()
+{
+    char hostname[256] = {};
+
+    if (gethostname(hostname, sizeof(hostname)) == SOCKET_ERROR)
+        return L"Unavailable";
+
+    addrinfo hints{};
+    hints.ai_family = AF_INET;
+    hints.ai_socktype = SOCK_STREAM;
+
+    addrinfo* result = nullptr;
+
+    if (getaddrinfo(hostname, nullptr, &hints, &result) != 0)
+        return L"Unavailable";
+
+    std::wstring selectedIP;
+
+    for (addrinfo* ptr = result; ptr != nullptr; ptr = ptr->ai_next)
+    {
+        sockaddr_in* address =
+            reinterpret_cast<sockaddr_in*>(ptr->ai_addr);
+
+        unsigned long ip = ntohl(address->sin_addr.s_addr);
+
+        unsigned int first = (ip >> 24) & 0xFF;
+        unsigned int second = (ip >> 16) & 0xFF;
+
+        // Bỏ loopback
+        if (first == 127)
+            continue;
+
+        // Bỏ APIPA
+        if (first == 169 && second == 254)
+            continue;
+
+        wchar_t buffer[INET_ADDRSTRLEN] = {};
+
+        if (InetNtopW(
+            AF_INET,
+            &address->sin_addr,
+            buffer,
+            INET_ADDRSTRLEN))
+        {
+            selectedIP = buffer;
+            break;
+        }
+    }
+
+    freeaddrinfo(result);
+
+    return selectedIP.empty() ? L"Unavailable" : selectedIP;
 }
 
 // ============================================================
@@ -435,7 +498,7 @@ void DrawServerUI(HDC hdc)
 
     DrawText(
         hdc,
-        L"AOI AUTO RECOVERY SERVER",
+        L"AOI SERVER",
         12, 14,
         g_fontTitle,
         COLOR_TEXT
@@ -493,7 +556,7 @@ void DrawServerUI(HDC hdc)
 
     DrawText(
         hdc,
-        L"Server Status",
+        L"Status",
         20, 62,
         g_fontNormal,
         RGB(55, 65, 81)
@@ -537,6 +600,36 @@ void DrawServerUI(HDC hdc)
     // ANIMATED TOGGLE SWITCH
     // --------------------------------------------------------
 
+    if (running)
+    {
+        std::wstring ip;
+
+        {
+            std::lock_guard<std::mutex> lock(g_ipMutex);
+            ip = g_serverIP;
+        }
+
+        std::wstring ipText = L"IP: " + ip;
+
+        SetBkMode(hdc, TRANSPARENT);
+        SetTextColor(hdc, COLOR_GREEN);
+
+        HFONT oldIPFont = static_cast<HFONT>(
+            SelectObject(hdc, g_fontNormal)
+            );
+
+        TextOutW(
+            hdc,
+            20,
+            98,
+            ipText.c_str(),
+            static_cast<int>(ipText.length())
+        );
+
+        SelectObject(hdc, oldIPFont);
+    }
+
+    // Animated toggle switch
     COLORREF switchColor = BlendColor(
         RGB(209, 213, 219),
         COLOR_GREEN,
@@ -589,7 +682,7 @@ void DrawServerUI(HDC hdc)
 
     DrawText(
         hdc,
-        L"Server Logs",
+        L"Logs",
         12, 143,
         g_fontNormal,
         COLOR_TEXT
@@ -613,7 +706,7 @@ void DrawServerUI(HDC hdc)
 
     DrawText(
         hdc,
-        L"AOI Auto Recovery Server",
+        L"Copyright by Sbtxh",
         12, 317,
         g_fontSmall,
         COLOR_MUTED
@@ -856,6 +949,9 @@ void HandleClient(SOCKET clientSocket)
 
 void ServerWorkerFinished()
 {
+    std::lock_guard<std::mutex> lock(g_ipMutex);
+    g_serverIP.clear();
+
     g_serverRunning.store(false);
     g_workerActive.store(false);
 
@@ -935,7 +1031,41 @@ void ServerWorker()
         return;
     }
 
+    // Get LAN IP
+    std::wstring localIP = GetServerLocalIP();
+
+    {
+        std::lock_guard<std::mutex> lock(g_ipMutex);
+        g_serverIP = localIP;
+    }
+
+    // Update UI
+    if (g_mainWindow && IsWindow(g_mainWindow))
+    {
+        PostMessageW(
+            g_mainWindow,
+            WM_APP_IP_UPDATED,
+            0,
+            0
+        );
+    }
+
     ServerLog("[INFO] Server started.");
+
+    {
+        std::wstring ip;
+
+        {
+            std::lock_guard<std::mutex> lock(g_ipMutex);
+            ip = g_serverIP;
+        }
+
+        ServerLog(
+            "[INFO] Server IP: " +
+            std::string(ip.begin(), ip.end())
+        );
+    }
+
     ServerLog("[INFO] Port: 8765");
     ServerLog("[INFO] Waiting for client connection...");
 
@@ -1391,6 +1521,15 @@ LRESULT CALLBACK WindowProc(
 
             break;
         }
+
+        case WM_APP_IP_UPDATED:
+        {
+            RECT ipRect{ 12, 88, 405, 125 };
+
+            InvalidateRect(hwnd, &ipRect, FALSE);
+
+            return 0;
+        }
     }
 
     return DefWindowProcW(
@@ -1474,7 +1613,7 @@ int WINAPI wWinMain(
     HWND hwnd = CreateWindowExW(
         0,
         CLASS_NAME,
-        L"AOI Auto Recovery Server",
+        L"AOI Server",
         windowStyle,
         CW_USEDEFAULT,
         CW_USEDEFAULT,
