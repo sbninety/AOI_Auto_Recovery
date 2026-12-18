@@ -1,12 +1,16 @@
-﻿#include <winsock2.h>
+﻿#define WIN32_LEAN_AND_MEAN
+#define _RICHEDIT_VER 0x0500
+
+#include <winsock2.h>
 #include <ws2tcpip.h>
 #include <windows.h>
+#include <richedit.h>
 
-#include <iostream>
 #include <string>
 #include <thread>
 #include <atomic>
 #include <mutex>
+#include <vector>
 
 #include "../Common/Config.h"
 #include "../Common/Network.h"
@@ -17,8 +21,45 @@
 #pragma comment(lib, "Ws2_32.lib")
 
 // ============================================================
-// GLOBAL STATE
+// UI CONFIGURATION
 // ============================================================
+
+constexpr int CLIENT_WIDTH = 480;
+constexpr int CLIENT_HEIGHT = 336;
+
+constexpr int IDC_IP_EDIT = 1001;
+constexpr int IDC_LOG_EDIT = 1002;
+
+constexpr UINT WM_APP_LOG = WM_APP + 1;
+constexpr UINT WM_APP_WORKER_STOPPED = WM_APP + 2;
+
+// ============================================================
+// GLOBAL UI STATE
+// ============================================================
+
+HWND g_mainWindow = nullptr;
+HWND g_ipEdit = nullptr;
+HWND g_logEdit = nullptr;
+
+HFONT g_fontNormal = nullptr;
+HFONT g_fontTitle = nullptr;
+HFONT g_fontSmall = nullptr;
+
+HBRUSH g_backgroundBrush = nullptr;
+HBRUSH g_editBrush = nullptr;
+
+HMODULE g_richEditModule = nullptr;
+
+// ============================================================
+// GLOBAL WORKER STATE
+// ============================================================
+
+std::atomic<bool> g_clientRunning(false);
+std::atomic<bool> g_workerActive(false);
+
+std::atomic<SOCKET> g_activeSocket(INVALID_SOCKET);
+
+std::thread g_workerThread;
 
 // Server response state
 static std::atomic<bool> g_responseReceived(false);
@@ -28,10 +69,143 @@ static std::mutex g_responseMutex;
 static std::string g_serverResponse;
 
 // ============================================================
+// COLOR - SAME AS SERVER UI
+// ============================================================
+
+const COLORREF UI_COLOR_BACKGROUND = RGB(25, 28, 34);
+const COLORREF UI_COLOR_PANEL = RGB(34, 38, 45);
+const COLORREF UI_COLOR_TEXT = RGB(230, 233, 238);
+const COLORREF UI_COLOR_MUTED = RGB(145, 153, 165);
+const COLORREF UI_COLOR_GREEN = RGB(70, 210, 130);
+const COLORREF UI_COLOR_RED = RGB(235, 85, 85);
+const COLORREF UI_COLOR_BLUE = RGB(75, 145, 235);
+
+// ============================================================
+// STRING CONVERSION
+// ============================================================
+
+std::wstring Utf8ToWide(const std::string& text)
+{
+    if (text.empty())
+        return L"";
+
+    int size = MultiByteToWideChar(
+        CP_UTF8,
+        0,
+        text.c_str(),
+        -1,
+        nullptr,
+        0
+    );
+
+    if (size <= 0)
+        return L"";
+
+    std::vector<wchar_t> buffer(size);
+
+    MultiByteToWideChar(
+        CP_UTF8,
+        0,
+        text.c_str(),
+        -1,
+        buffer.data(),
+        size
+    );
+
+    return std::wstring(buffer.data());
+}
+
+std::string WideToUtf8(const std::wstring& text)
+{
+    if (text.empty())
+        return "";
+
+    int size = WideCharToMultiByte(
+        CP_UTF8,
+        0,
+        text.c_str(),
+        -1,
+        nullptr,
+        0,
+        nullptr,
+        nullptr
+    );
+
+    if (size <= 0)
+        return "";
+
+    std::vector<char> buffer(size);
+
+    WideCharToMultiByte(
+        CP_UTF8,
+        0,
+        text.c_str(),
+        -1,
+        buffer.data(),
+        size,
+        nullptr,
+        nullptr
+    );
+
+    return std::string(buffer.data());
+}
+
+// ============================================================
+// UI LOGGING
+// ============================================================
+
+void AppendLogToUI(const std::string& message)
+{
+    if (!g_mainWindow || !IsWindow(g_mainWindow))
+        return;
+
+    std::wstring* logText = new std::wstring(
+        Utf8ToWide(message) + L"\r\n"
+    );
+
+    if (!PostMessageW(
+        g_mainWindow,
+        WM_APP_LOG,
+        0,
+        reinterpret_cast<LPARAM>(logText)
+    ))
+    {
+        delete logText;
+    }
+}
+
+void AppendLogText(const std::wstring& message)
+{
+    if (!g_logEdit)
+        return;
+
+    SendMessageW(
+        g_logEdit,
+        EM_SETSEL,
+        static_cast<WPARAM>(-1),
+        static_cast<LPARAM>(-1)
+    );
+
+    SendMessageW(
+        g_logEdit,
+        EM_REPLACESEL,
+        FALSE,
+        reinterpret_cast<LPARAM>(message.c_str())
+    );
+
+    SendMessageW(
+        g_logEdit,
+        EM_SCROLLCARET,
+        0,
+        0
+    );
+}
+
+// ============================================================
 // CONNECT TO SERVER
 // ============================================================
 
-SOCKET ConnectToServer(const char* serverIP)
+SOCKET ConnectToServer(const std::string& serverIP)
 {
     SOCKET sock = socket(
         AF_INET,
@@ -45,6 +219,8 @@ SOCKET ConnectToServer(const char* serverIP)
         return INVALID_SOCKET;
     }
 
+    g_activeSocket = sock;
+
     sockaddr_in serverAddress = {};
 
     serverAddress.sin_family = AF_INET;
@@ -52,18 +228,20 @@ SOCKET ConnectToServer(const char* serverIP)
 
     if (inet_pton(
         AF_INET,
-        serverIP,
+        serverIP.c_str(),
         &serverAddress.sin_addr
     ) != 1)
     {
         AOILogger::Error("Invalid Server IP address.");
 
+        g_activeSocket = INVALID_SOCKET;
         closesocket(sock);
+
         return INVALID_SOCKET;
     }
 
     AOILogger::Info(
-        std::string("Connecting to Server: ") + serverIP
+        "Connecting to Server: " + serverIP
     );
 
     if (connect(
@@ -74,7 +252,18 @@ SOCKET ConnectToServer(const char* serverIP)
     {
         AOILogger::Error("Cannot connect to Server.");
 
+        g_activeSocket = INVALID_SOCKET;
         closesocket(sock);
+
+        return INVALID_SOCKET;
+    }
+
+    if (!g_clientRunning)
+    {
+        shutdown(sock, SD_BOTH);
+        g_activeSocket = INVALID_SOCKET;
+        closesocket(sock);
+
         return INVALID_SOCKET;
     }
 
@@ -106,9 +295,12 @@ void ServerReceiverThread(SOCKET sock)
     }
     else
     {
-        AOILogger::Error(
-            "Server connection closed without response."
-        );
+        if (g_clientRunning)
+        {
+            AOILogger::Error(
+                "Server connection closed without response."
+            );
+        }
     }
 
     g_receiverFinished = true;
@@ -118,14 +310,11 @@ void ServerReceiverThread(SOCKET sock)
 // ADDITIONAL POPUP MONITORING
 // ============================================================
 
-// Popup thứ hai trở đi:
-// - Không OCR.
-// - Không kiểm tra mã lỗi.
-// - Chỉ tìm popup theo bộ lọc hình ảnh hiện tại.
-// - Click RESET.
-
 bool MonitorAdditionalPopups()
 {
+    if (!g_clientRunning)
+        return false;
+
     if (AOIReset::ClickReset(false))
     {
         AOILogger::Info(
@@ -144,10 +333,7 @@ bool MonitorAdditionalPopups()
 // WAIT FOR LAUNCHER
 // ============================================================
 
-// Trong thời gian chờ Launcher:
-// Client vẫn tiếp tục phát hiện và RESET popup mới.
-
-void WaitForLauncherWhileMonitoring()
+bool WaitForLauncherWhileMonitoring()
 {
     AOILogger::Info(
         "Waiting for Launcher: " +
@@ -162,16 +348,24 @@ void WaitForLauncherWhileMonitoring()
             AOIConfig::LAUNCH_WAIT_SECONDS
             ) * 1000ULL;
 
-    while (GetTickCount64() - startTime < waitTime)
+    while (
+        g_clientRunning &&
+        GetTickCount64() - startTime < waitTime
+        )
     {
         MonitorAdditionalPopups();
 
         Sleep(AOIConfig::CLIENT_MONITOR_INTERVAL_MS);
     }
 
+    if (!g_clientRunning)
+        return false;
+
     AOILogger::Info(
         "Launcher waiting period completed."
     );
+
+    return true;
 }
 
 // ============================================================
@@ -189,44 +383,24 @@ void CloseServerConnection(
 
     if (sock != INVALID_SOCKET)
     {
+        SOCKET expected = sock;
+
+        g_activeSocket.compare_exchange_strong(
+            expected,
+            INVALID_SOCKET
+        );
+
         closesocket(sock);
         sock = INVALID_SOCKET;
     }
 }
 
 // ============================================================
-// MAIN
+// CLIENT WORKER
 // ============================================================
 
-int main(int argc, char* argv[])
+void ClientWorker(const std::string serverIP)
 {
-    std::cout
-        << "========================================\n"
-        << "          AOI AUTO RECOVERY CLIENT\n"
-        << "========================================\n";
-
-    // --------------------------------------------------------
-    // Check arguments
-    // --------------------------------------------------------
-
-    if (argc < 2)
-    {
-        AOILogger::Error(
-            "Missing Server IP address."
-        );
-
-        std::cout
-            << "Usage: AOIRecoveryClient.exe 192.168.1.100\n";
-
-        return 1;
-    }
-
-    const char* serverIP = argv[1];
-
-    // --------------------------------------------------------
-    // Initialize Winsock
-    // --------------------------------------------------------
-
     WSADATA wsaData = {};
 
     if (WSAStartup(
@@ -235,12 +409,26 @@ int main(int argc, char* argv[])
     ) != 0)
     {
         AOILogger::Error("WSAStartup failed.");
-        return 1;
+
+        g_clientRunning = false;
+        g_workerActive = false;
+
+        PostMessageW(
+            g_mainWindow,
+            WM_APP_WORKER_STOPPED,
+            0,
+            0
+        );
+
+        return;
     }
 
-    // --------------------------------------------------------
-    // Recovery state
-    // --------------------------------------------------------
+    AOILogger::Info("AOI Recovery Client started.");
+    AOILogger::Info("Monitoring AOI popups...");
+
+    // ========================================================
+    // RECOVERY STATE
+    // ========================================================
 
     bool recoveryCycleActive = false;
     bool launchWaitCompleted = false;
@@ -249,14 +437,11 @@ int main(int argc, char* argv[])
     SOCKET serverSocket = INVALID_SOCKET;
     std::thread receiverThread;
 
-    AOILogger::Info("AOI Recovery Client started.");
-    AOILogger::Info("Monitoring AOI popups...");
-
     // ========================================================
     // MAIN MONITORING LOOP
     // ========================================================
 
-    while (true)
+    while (g_clientRunning)
     {
         // ====================================================
         // STATE 1: NORMAL MONITORING
@@ -264,10 +449,11 @@ int main(int argc, char* argv[])
 
         if (!recoveryCycleActive)
         {
-            // Chỉ lỗi nằm trong danh sách cho phép
-            // mới được kích hoạt recovery.
             if (AOIReset::ClickReset(true))
             {
+                if (!g_clientRunning)
+                    break;
+
                 AOILogger::Info(
                     "Allowed error detected."
                 );
@@ -276,23 +462,28 @@ int main(int argc, char* argv[])
                     "First popup RESET clicked."
                 );
 
-                // Khóa chu kỳ ngay lập tức.
                 recoveryCycleActive = true;
 
                 Sleep(AOIConfig::POPUP_CLICK_COOLDOWN_MS);
 
-                // ------------------------------------------------
-                // Connect to Server
-                // ------------------------------------------------
+                if (!g_clientRunning)
+                    break;
+
+                // --------------------------------------------
+                // CONNECT TO SERVER
+                // --------------------------------------------
 
                 serverSocket = ConnectToServer(serverIP);
 
                 if (serverSocket == INVALID_SOCKET)
                 {
-                    AOILogger::Error(
-                        "Cannot contact Server. "
-                        "Starting a new monitoring cycle."
-                    );
+                    if (g_clientRunning)
+                    {
+                        AOILogger::Error(
+                            "Cannot contact Server. "
+                            "Starting a new monitoring cycle."
+                        );
+                    }
 
                     recoveryCycleActive = false;
                     launchWaitCompleted = false;
@@ -301,9 +492,9 @@ int main(int argc, char* argv[])
                     continue;
                 }
 
-                // ------------------------------------------------
-                // Send RECOVER only once
-                // ------------------------------------------------
+                // --------------------------------------------
+                // SEND RECOVER
+                // --------------------------------------------
 
                 if (!AOINetwork::SendLine(
                     serverSocket,
@@ -316,8 +507,8 @@ int main(int argc, char* argv[])
 
                     closesocket(serverSocket);
                     serverSocket = INVALID_SOCKET;
+                    g_activeSocket = INVALID_SOCKET;
 
-                    // Send thất bại: kết thúc chu kỳ hiện tại.
                     recoveryCycleActive = false;
                     launchWaitCompleted = false;
                     startPending = false;
@@ -329,9 +520,9 @@ int main(int argc, char* argv[])
                     "RECOVER sent to Server."
                 );
 
-                // ------------------------------------------------
-                // Reset response state
-                // ------------------------------------------------
+                // --------------------------------------------
+                // RESET RESPONSE STATE
+                // --------------------------------------------
 
                 g_responseReceived = false;
                 g_receiverFinished = false;
@@ -341,9 +532,9 @@ int main(int argc, char* argv[])
                     g_serverResponse.clear();
                 }
 
-                // ------------------------------------------------
-                // Start receiver thread
-                // ------------------------------------------------
+                // --------------------------------------------
+                // START RECEIVER THREAD
+                // --------------------------------------------
 
                 receiverThread = std::thread(
                     ServerReceiverThread,
@@ -358,14 +549,20 @@ int main(int argc, char* argv[])
 
         else
         {
-            // ------------------------------------------------
-            // Continue monitoring additional popups
-            // ------------------------------------------------
+            bool additionalPopupHandled = false;
+
+            // -----------------------------------------------
+            // MONITOR ADDITIONAL POPUPS
+            // -----------------------------------------------
 
             if (!g_responseReceived && !g_receiverFinished)
             {
-                MonitorAdditionalPopups();
+                additionalPopupHandled =
+                    MonitorAdditionalPopups();
             }
+
+            if (!g_clientRunning)
+                break;
 
             // =================================================
             // STATE 2.1: SERVER RESPONSE RECEIVED
@@ -380,16 +577,10 @@ int main(int argc, char* argv[])
                     response = g_serverResponse;
                 }
 
-                // Receiver đã hoàn tất trước khi g_responseReceived
-                // được đặt true.
                 CloseServerConnection(
                     serverSocket,
                     receiverThread
                 );
-
-                // ------------------------------------------------
-                // Server successfully launched AOI Launcher
-                // ------------------------------------------------
 
                 if (response == "LAUNCH_OK")
                 {
@@ -397,7 +588,8 @@ int main(int argc, char* argv[])
                         "AOI Launcher launched successfully."
                     );
 
-                    WaitForLauncherWhileMonitoring();
+                    if (!WaitForLauncherWhileMonitoring())
+                        break;
 
                     launchWaitCompleted = true;
                     startPending = true;
@@ -409,18 +601,17 @@ int main(int argc, char* argv[])
                 else if (response == "RECOVERY_FAILED")
                 {
                     AOILogger::Error(
-                        "Server recovery failed. Starting a new monitoring cycle."
+                        "Server recovery failed. "
+                        "Starting a new monitoring cycle."
                     );
 
-                    // Không thực hiện START.
                     startPending = false;
-
-                    // Mở khóa chu kỳ hiện tại.
                     recoveryCycleActive = false;
                     launchWaitCompleted = false;
 
                     AOILogger::Info(
-                        "Recovery cycle reset. Monitoring for the next allowed error."
+                        "Recovery cycle reset. "
+                        "Monitoring for the next allowed error."
                     );
                 }
                 else
@@ -429,13 +620,13 @@ int main(int argc, char* argv[])
                         "Unexpected Server response: " + response
                     );
 
-                    // Response không hợp lệ: kết thúc chu kỳ hiện tại.
                     startPending = false;
                     recoveryCycleActive = false;
                     launchWaitCompleted = false;
 
                     AOILogger::Info(
-                        "Recovery cycle reset. Monitoring for the next allowed error."
+                        "Recovery cycle reset. "
+                        "Monitoring for the next allowed error."
                     );
                 }
             }
@@ -444,9 +635,11 @@ int main(int argc, char* argv[])
             // STATE 2.2: SERVER DISCONNECTED
             // =================================================
 
-            if (!g_responseReceived &&
+            else if (
+                !g_responseReceived &&
                 g_receiverFinished &&
-                !launchWaitCompleted)
+                !launchWaitCompleted
+                )
             {
                 AOILogger::Error(
                     "Server disconnected without a response."
@@ -457,14 +650,13 @@ int main(int argc, char* argv[])
                     receiverThread
                 );
 
-                // Mất kết nối/không nhận được phản hồi:
-                // kết thúc chu kỳ và quay lại giám sát từ đầu.
                 startPending = false;
                 recoveryCycleActive = false;
                 launchWaitCompleted = false;
 
                 AOILogger::Info(
-                    "Recovery cycle reset. Monitoring for the next allowed error."
+                    "Recovery cycle reset. "
+                    "Monitoring for the next allowed error."
                 );
             }
 
@@ -474,12 +666,16 @@ int main(int argc, char* argv[])
 
             if (launchWaitCompleted && startPending)
             {
-                // --------------------------------------------
-                // Kiểm tra popup trước khi click START.
-                // Nếu có popup thì RESET và chưa START.
-                // --------------------------------------------
+                if (!additionalPopupHandled)
+                {
+                    additionalPopupHandled =
+                        MonitorAdditionalPopups();
+                }
 
-                if (MonitorAdditionalPopups())
+                if (!g_clientRunning)
+                    break;
+
+                if (additionalPopupHandled)
                 {
                     AOILogger::Info(
                         "Popup handled. START postponed."
@@ -487,10 +683,6 @@ int main(int argc, char* argv[])
                 }
                 else
                 {
-                    // ----------------------------------------
-                    // Click F4X START
-                    // ----------------------------------------
-
                     if (F4XAutomation::ClickStart())
                     {
                         AOILogger::Info(
@@ -498,7 +690,6 @@ int main(int argc, char* argv[])
                         );
 
                         startPending = false;
-
                         recoveryCycleActive = false;
                         launchWaitCompleted = false;
 
@@ -514,32 +705,720 @@ int main(int argc, char* argv[])
                             "Starting a new monitoring cycle."
                         );
 
-                        // Không tiếp tục thử click START.
                         startPending = false;
-
-                        // Mở khóa chu kỳ hiện tại.
                         recoveryCycleActive = false;
                         launchWaitCompleted = false;
                     }
                 }
             }
-
         }
-
-        // ----------------------------------------------------
-        // Monitoring interval
-        // ----------------------------------------------------
 
         Sleep(AOIConfig::CLIENT_MONITOR_INTERVAL_MS);
     }
 
-    // Chương trình chạy liên tục nên thông thường không tới đây.
-    CloseServerConnection(
-        serverSocket,
-        receiverThread
-    );
+    // ========================================================
+    // CLEANUP
+    // ========================================================
+
+    if (serverSocket != INVALID_SOCKET)
+    {
+        shutdown(serverSocket, SD_BOTH);
+
+        CloseServerConnection(
+            serverSocket,
+            receiverThread
+        );
+    }
+    else if (receiverThread.joinable())
+    {
+        receiverThread.join();
+    }
+
+    g_activeSocket = INVALID_SOCKET;
 
     WSACleanup();
 
-    return 0;
+    AOILogger::Info("AOI Recovery Client stopped.");
+
+    g_clientRunning = false;
+    g_workerActive = false;
+
+    PostMessageW(
+        g_mainWindow,
+        WM_APP_WORKER_STOPPED,
+        0,
+        0
+    );
+}
+
+// ============================================================
+// START CLIENT
+// ============================================================
+
+void StartClient()
+{
+    if (g_workerActive)
+        return;
+
+    int length = GetWindowTextLengthW(g_ipEdit);
+
+    std::vector<wchar_t> buffer(length + 1);
+
+    GetWindowTextW(
+        g_ipEdit,
+        buffer.data(),
+        length + 1
+    );
+
+    std::wstring ipWide(buffer.data());
+
+    if (ipWide.empty())
+    {
+        ipWide = L"1.1.1.1";
+        SetWindowTextW(g_ipEdit, ipWide.c_str());
+    }
+
+    std::string serverIP = WideToUtf8(ipWide);
+
+    g_responseReceived = false;
+    g_receiverFinished = false;
+
+    {
+        std::lock_guard<std::mutex> lock(g_responseMutex);
+        g_serverResponse.clear();
+    }
+
+    g_clientRunning = true;
+    g_workerActive = true;
+
+    EnableWindow(g_ipEdit, FALSE);
+
+    InvalidateRect(g_mainWindow, nullptr, TRUE);
+
+    g_workerThread = std::thread(
+        ClientWorker,
+        serverIP
+    );
+}
+
+// ============================================================
+// STOP CLIENT
+// ============================================================
+
+void StopClient()
+{
+    if (!g_workerActive)
+        return;
+
+    g_clientRunning = false;
+
+    SOCKET sock = g_activeSocket.load();
+
+    if (sock != INVALID_SOCKET)
+    {
+        shutdown(sock, SD_BOTH);
+    }
+
+    InvalidateRect(g_mainWindow, nullptr, TRUE);
+}
+
+// ============================================================
+// DRAW UI
+// ============================================================
+
+void DrawClientUI(HDC hdc)
+{
+    RECT clientRect{
+        0, 0,
+        CLIENT_WIDTH,
+        CLIENT_HEIGHT
+    };
+
+    HBRUSH background = CreateSolidBrush(UI_COLOR_BACKGROUND);
+    FillRect(hdc, &clientRect, background);
+    DeleteObject(background);
+
+    SetBkMode(hdc, TRANSPARENT);
+
+    // --------------------------------------------------------
+    // HEADER
+    // --------------------------------------------------------
+
+    HFONT oldFont = (HFONT)SelectObject(hdc, g_fontTitle);
+    SetTextColor(hdc, UI_COLOR_TEXT);
+
+    TextOutW(hdc, 12, 12, L"AOI CLIENT", 10);
+
+    SelectObject(hdc, oldFont);
+
+    // Client badge
+    RECT badgeRect{ 365, 12, 468, 30 };
+
+    HBRUSH badgeBrush = CreateSolidBrush(UI_COLOR_PANEL);
+    FillRect(hdc, &badgeRect, badgeBrush);
+    DeleteObject(badgeBrush);
+
+    oldFont = (HFONT)SelectObject(hdc, g_fontSmall);
+    SetTextColor(hdc, UI_COLOR_GREEN);
+
+    DrawTextW(
+        hdc,
+        L"CLIENT",
+        -1,
+        &badgeRect,
+        DT_CENTER | DT_VCENTER | DT_SINGLELINE
+    );
+
+    SelectObject(hdc, oldFont);
+
+    // Header separator
+    HPEN separatorPen = CreatePen(
+        PS_SOLID,
+        1,
+        RGB(58, 64, 74)
+    );
+
+    HPEN oldPen = (HPEN)SelectObject(hdc, separatorPen);
+
+    MoveToEx(hdc, 12, 44, nullptr);
+    LineTo(hdc, 468, 44);
+
+    // --------------------------------------------------------
+    // STATUS
+    // --------------------------------------------------------
+
+    oldFont = (HFONT)SelectObject(hdc, g_fontNormal);
+    SetTextColor(hdc, UI_COLOR_TEXT);
+
+    TextOutW(hdc, 20, 62, L"Client Status", 13);
+
+    bool running = g_clientRunning.load();
+    bool stopping = g_workerActive.load() && !running;
+
+    if (stopping)
+    {
+        SetTextColor(hdc, UI_COLOR_MUTED);
+        TextOutW(hdc, 370, 62, L"STOPPING", 8);
+    }
+    else
+    {
+        SetTextColor(
+            hdc,
+            running ? UI_COLOR_GREEN : UI_COLOR_RED
+        );
+
+        TextOutW(
+            hdc,
+            390,
+            62,
+            running ? L"ON" : L"OFF",
+            running ? 2 : 3
+        );
+    }
+
+    // Status indicator
+    HBRUSH statusBrush = CreateSolidBrush(
+        stopping
+        ? UI_COLOR_MUTED
+        : (running ? UI_COLOR_GREEN : UI_COLOR_RED)
+    );
+
+    HBRUSH previousBrush = (HBRUSH)SelectObject(
+        hdc,
+        statusBrush
+    );
+
+    Ellipse(hdc, 425, 68, 437, 80);
+
+    SelectObject(hdc, previousBrush);
+    DeleteObject(statusBrush);
+
+    SelectObject(hdc, oldFont);
+
+    // --------------------------------------------------------
+    // SERVER IP LABEL
+    // --------------------------------------------------------
+
+    oldFont = (HFONT)SelectObject(hdc, g_fontNormal);
+    SetTextColor(hdc, UI_COLOR_MUTED);
+
+    TextOutW(hdc, 20, 98, L"Server IP:", 10);
+
+    SelectObject(hdc, oldFont);
+
+    // --------------------------------------------------------
+    // SWITCH
+    // --------------------------------------------------------
+
+    RECT switchRect{ 420, 94, 468, 116 };
+
+    HBRUSH switchBrush = CreateSolidBrush(
+        running
+        ? RGB(35, 120, 85)
+        : RGB(75, 80, 90)
+    );
+
+    previousBrush = (HBRUSH)SelectObject(
+        hdc,
+        switchBrush
+    );
+
+    HPEN switchPen = CreatePen(
+        PS_SOLID,
+        1,
+        running
+        ? RGB(35, 120, 85)
+        : RGB(75, 80, 90)
+    );
+
+    HPEN previousPen = (HPEN)SelectObject(
+        hdc,
+        switchPen
+    );
+
+    RoundRect(
+        hdc,
+        switchRect.left,
+        switchRect.top,
+        switchRect.right,
+        switchRect.bottom,
+        22,
+        22
+    );
+
+    SelectObject(hdc, previousBrush);
+    SelectObject(hdc, previousPen);
+
+    DeleteObject(switchBrush);
+    DeleteObject(switchPen);
+
+    // Switch knob
+    HBRUSH knobBrush = CreateSolidBrush(RGB(245, 245, 245));
+
+    previousBrush = (HBRUSH)SelectObject(
+        hdc,
+        knobBrush
+    );
+
+    int knobX = running ? 444 : 423;
+
+    Ellipse(
+        hdc,
+        knobX,
+        96,
+        knobX + 18,
+        114
+    );
+
+    SelectObject(hdc, previousBrush);
+    DeleteObject(knobBrush);
+
+    // --------------------------------------------------------
+    // LOG HEADER
+    // --------------------------------------------------------
+
+    SelectObject(hdc, separatorPen);
+
+    MoveToEx(hdc, 12, 132, nullptr);
+    LineTo(hdc, 468, 132);
+
+    oldFont = (HFONT)SelectObject(hdc, g_fontNormal);
+    SetTextColor(hdc, UI_COLOR_TEXT);
+
+    TextOutW(hdc, 12, 143, L"LOG", 3);
+
+    SelectObject(hdc, oldFont);
+
+    // --------------------------------------------------------
+    // FOOTER
+    // --------------------------------------------------------
+
+    oldFont = (HFONT)SelectObject(hdc, g_fontSmall);
+    SetTextColor(hdc, UI_COLOR_MUTED);
+
+    const wchar_t* footerText = L"AOI Auto Recovery Client";
+
+    SIZE footerSize{};
+
+    GetTextExtentPoint32W(
+        hdc,
+        footerText,
+        static_cast<int>(wcslen(footerText)),
+        &footerSize
+    );
+
+    int footerX = (CLIENT_WIDTH - footerSize.cx) / 2;
+
+    TextOutW(
+        hdc,
+        footerX,
+        317,
+        footerText,
+        static_cast<int>(wcslen(footerText))
+    );
+
+    SelectObject(hdc, oldFont);
+
+    SelectObject(hdc, oldPen);
+    DeleteObject(separatorPen);
+}
+
+// ============================================================
+// WINDOW PROCEDURE
+// ============================================================
+
+LRESULT CALLBACK WindowProc(
+    HWND hwnd,
+    UINT message,
+    WPARAM wParam,
+    LPARAM lParam)
+{
+    switch (message)
+    {
+    case WM_CREATE:
+    {
+        g_fontNormal = CreateFontW(
+            -16, 0, 0, 0,
+            FW_NORMAL,
+            FALSE, FALSE, FALSE,
+            DEFAULT_CHARSET,
+            OUT_DEFAULT_PRECIS,
+            CLIP_DEFAULT_PRECIS,
+            CLEARTYPE_QUALITY,
+            DEFAULT_PITCH,
+            L"Segoe UI"
+        );
+
+        g_fontTitle = CreateFontW(
+            -23, 0, 0, 0,
+            FW_BOLD,
+            FALSE, FALSE, FALSE,
+            DEFAULT_CHARSET,
+            OUT_DEFAULT_PRECIS,
+            CLIP_DEFAULT_PRECIS,
+            CLEARTYPE_QUALITY,
+            DEFAULT_PITCH,
+            L"Segoe UI"
+        );
+
+        g_fontSmall = CreateFontW(
+            -12, 0, 0, 0,
+            FW_NORMAL,
+            FALSE, FALSE, FALSE,
+            DEFAULT_CHARSET,
+            OUT_DEFAULT_PRECIS,
+            CLIP_DEFAULT_PRECIS,
+            CLEARTYPE_QUALITY,
+            DEFAULT_PITCH,
+            L"Segoe UI"
+        );
+
+        g_backgroundBrush = CreateSolidBrush(UI_COLOR_BACKGROUND);
+        g_editBrush = CreateSolidBrush(UI_COLOR_PANEL);
+
+        // ----------------------------------------------------
+        // SERVER IP INPUT
+        // ----------------------------------------------------
+
+        g_ipEdit = CreateWindowExW(
+            WS_EX_CLIENTEDGE,
+            L"EDIT",
+            L"1.1.1.1",
+            WS_CHILD | WS_VISIBLE | ES_AUTOHSCROLL,
+            95,
+            94,
+            260,
+            24,
+            hwnd,
+            (HMENU)IDC_IP_EDIT,
+            GetModuleHandleW(nullptr),
+            nullptr
+        );
+
+        SendMessageW(
+            g_ipEdit,
+            WM_SETFONT,
+            (WPARAM)g_fontNormal,
+            TRUE
+        );
+
+        // ----------------------------------------------------
+        // LOG WINDOW
+        // ----------------------------------------------------
+
+        g_richEditModule = LoadLibraryW(L"Msftedit.dll");
+
+        g_logEdit = CreateWindowExW(
+            WS_EX_CLIENTEDGE,
+            L"RICHEDIT50W",
+            L"",
+            WS_CHILD | WS_VISIBLE |
+            ES_MULTILINE |
+            ES_READONLY |
+            WS_VSCROLL |
+            ES_AUTOVSCROLL,
+            12,
+            166,
+            456,
+            145,
+            hwnd,
+            (HMENU)IDC_LOG_EDIT,
+            GetModuleHandleW(nullptr),
+            nullptr
+        );
+
+        SendMessageW(
+            g_logEdit,
+            WM_SETFONT,
+            (WPARAM)g_fontSmall,
+            TRUE
+        );
+
+        SendMessageW(
+            g_logEdit,
+            EM_SETBKGNDCOLOR,
+            0,
+            UI_COLOR_PANEL
+        );
+
+        CHARFORMAT2W logFormat = {};
+
+        logFormat.cbSize = sizeof(logFormat);
+        logFormat.dwMask = CFM_COLOR | CFM_FACE | CFM_SIZE;
+        logFormat.crTextColor = UI_COLOR_TEXT;
+        logFormat.yHeight = 150;
+
+        wcscpy_s(
+            logFormat.szFaceName,
+            LF_FACESIZE,
+            L"Consolas"
+        );
+
+        SendMessageW(
+            g_logEdit,
+            EM_SETCHARFORMAT,
+            SCF_ALL,
+            (LPARAM)&logFormat
+        );
+
+        // Register logger callback
+        AOILogger::SetCallback(AppendLogToUI);
+
+        AppendLogText(L"[INFO] AOI Recovery Client initialized.\r\n");
+
+        return 0;
+    }
+
+    case WM_CTLCOLOREDIT:
+    {
+        HDC hdc = (HDC)wParam;
+
+        SetTextColor(hdc, UI_COLOR_TEXT);
+        SetBkColor(hdc, UI_COLOR_PANEL);
+
+        return (LRESULT)g_editBrush;
+    }
+
+    case WM_PAINT:
+    {
+        PAINTSTRUCT ps{};
+
+        HDC hdc = BeginPaint(hwnd, &ps);
+
+        HDC memoryDC = CreateCompatibleDC(hdc);
+
+        HBITMAP bitmap = CreateCompatibleBitmap(
+            hdc,
+            CLIENT_WIDTH,
+            CLIENT_HEIGHT
+        );
+
+        HBITMAP oldBitmap = (HBITMAP)SelectObject(
+            memoryDC,
+            bitmap
+        );
+
+        DrawClientUI(memoryDC);
+
+        BitBlt(
+            hdc,
+            0,
+            0,
+            CLIENT_WIDTH,
+            CLIENT_HEIGHT,
+            memoryDC,
+            0,
+            0,
+            SRCCOPY
+        );
+
+        SelectObject(memoryDC, oldBitmap);
+
+        DeleteObject(bitmap);
+        DeleteDC(memoryDC);
+
+        EndPaint(hwnd, &ps);
+
+        return 0;
+    }
+
+    case WM_LBUTTONUP:
+    {
+        int x = LOWORD(lParam);
+        int y = HIWORD(lParam);
+
+        if (x >= 416 && x <= 472 &&
+            y >= 88 && y <= 122)
+        {
+            if (!g_workerActive)
+            {
+                StartClient();
+            }
+            else if (g_clientRunning)
+            {
+                StopClient();
+            }
+        }
+
+        return 0;
+    }
+
+    case WM_APP_LOG:
+    {
+        std::wstring* logText =
+            reinterpret_cast<std::wstring*>(lParam);
+
+        if (logText)
+        {
+            AppendLogText(*logText);
+            delete logText;
+        }
+
+        return 0;
+    }
+
+    case WM_APP_WORKER_STOPPED:
+    {
+        if (g_workerThread.joinable())
+            g_workerThread.join();
+
+        EnableWindow(g_ipEdit, TRUE);
+
+        InvalidateRect(hwnd, nullptr, TRUE);
+
+        return 0;
+    }
+
+    case WM_DESTROY:
+    {
+        StopClient();
+
+        if (g_workerThread.joinable())
+            g_workerThread.join();
+
+        AOILogger::SetCallback({});
+
+        if (g_fontNormal)
+            DeleteObject(g_fontNormal);
+
+        if (g_fontTitle)
+            DeleteObject(g_fontTitle);
+
+        if (g_fontSmall)
+            DeleteObject(g_fontSmall);
+
+        if (g_backgroundBrush)
+            DeleteObject(g_backgroundBrush);
+
+        if (g_editBrush)
+            DeleteObject(g_editBrush);
+
+        if (g_richEditModule)
+            FreeLibrary(g_richEditModule);
+
+        PostQuitMessage(0);
+
+        return 0;
+    }
+    }
+
+    return DefWindowProcW(
+        hwnd,
+        message,
+        wParam,
+        lParam
+    );
+}
+
+// ============================================================
+// WINDOWS ENTRY POINT
+// ============================================================
+
+int WINAPI wWinMain(
+    HINSTANCE hInstance,
+    HINSTANCE,
+    PWSTR,
+    int nCmdShow)
+{
+    const wchar_t CLASS_NAME[] = L"AOIRecoveryClientWindow";
+
+    WNDCLASSW wc = {};
+
+    wc.lpfnWndProc = WindowProc;
+    wc.hInstance = hInstance;
+    wc.lpszClassName = CLASS_NAME;
+    wc.hCursor = LoadCursor(nullptr, IDC_ARROW);
+    wc.hbrBackground = nullptr;
+
+    RegisterClassW(&wc);
+
+    RECT windowRect{
+        0,
+        0,
+        CLIENT_WIDTH,
+        CLIENT_HEIGHT
+    };
+
+    AdjustWindowRect(
+        &windowRect,
+        WS_OVERLAPPED |
+        WS_CAPTION |
+        WS_SYSMENU |
+        WS_MINIMIZEBOX,
+        FALSE
+    );
+
+    g_mainWindow = CreateWindowExW(
+        0,
+        CLASS_NAME,
+        L"AOI Auto Recovery Client",
+        WS_OVERLAPPED |
+        WS_CAPTION |
+        WS_SYSMENU |
+        WS_MINIMIZEBOX,
+        CW_USEDEFAULT,
+        CW_USEDEFAULT,
+        windowRect.right - windowRect.left,
+        windowRect.bottom - windowRect.top,
+        nullptr,
+        nullptr,
+        hInstance,
+        nullptr
+    );
+
+    if (!g_mainWindow)
+        return 0;
+
+    ShowWindow(g_mainWindow, nCmdShow);
+    UpdateWindow(g_mainWindow);
+
+    MSG msg{};
+
+    while (GetMessageW(&msg, nullptr, 0, 0))
+    {
+        TranslateMessage(&msg);
+        DispatchMessageW(&msg);
+    }
+
+    return static_cast<int>(msg.wParam);
 }
