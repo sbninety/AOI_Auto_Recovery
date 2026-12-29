@@ -4,6 +4,7 @@
 #include <winsock2.h>
 #include <ws2tcpip.h>
 #include <windows.h>
+#include <windowsx.h>
 #include <richedit.h>
 
 #include <string>
@@ -11,13 +12,17 @@
 #include <atomic>
 #include <mutex>
 #include <vector>
+#include <sstream>
+#include <iomanip>
 
 #include "../Common/Config.h"
 #include "../Common/Network.h"
 #include "../Common/Logger.h"
 #include "AoiReset.h"
 #include "F4XAutomation.h"
+#include <commctrl.h>
 
+#pragma comment(lib, "comctl32.lib")
 #pragma comment(lib, "Ws2_32.lib")
 
 // ============================================================
@@ -32,6 +37,30 @@ constexpr int IDC_LOG_EDIT = 1002;
 
 constexpr UINT WM_APP_LOG = WM_APP + 1;
 constexpr UINT WM_APP_WORKER_STOPPED = WM_APP + 2;
+
+constexpr UINT_PTR SWITCH_TIMER_ID = 1;
+constexpr UINT SWITCH_TIMER_INTERVAL = 16;
+
+// ============================================================
+// COLORS - SAME AS SERVER
+// ============================================================
+
+const COLORREF UI_COLOR_BACKGROUND = RGB(255, 255, 255);
+
+const COLORREF COLOR_TEXT = RGB(20, 30, 45);
+const COLORREF COLOR_MUTED = RGB(120, 130, 145);
+
+const COLORREF COLOR_GREEN = RGB(22, 163, 74);
+const COLORREF COLOR_GREEN_LIGHT = RGB(220, 252, 231);
+
+const COLORREF COLOR_RED = RGB(220, 38, 38);
+const COLORREF COLOR_BLUE = RGB(96, 165, 250);
+const COLORREF COLOR_YELLOW = RGB(250, 204, 21);
+
+const COLORREF COLOR_LOG_BACKGROUND = RGB(17, 24, 39);
+const COLORREF COLOR_LOG_TIME = RGB(147, 197, 253);
+
+const COLORREF COLOR_SEPARATOR = RGB(229, 231, 235);
 
 // ============================================================
 // GLOBAL UI STATE
@@ -50,6 +79,28 @@ HBRUSH g_editBrush = nullptr;
 
 HMODULE g_richEditModule = nullptr;
 
+float g_switchProgress = 0.0f;
+float g_switchTarget = 0.0f;
+
+HWND g_customScrollBar = nullptr;
+
+bool g_scrollDragging = false;
+int g_scrollDragOffset = 0;
+
+constexpr COLORREF SCROLL_TRACK_COLOR = RGB(17, 24, 39);
+constexpr COLORREF SCROLL_THUMB_COLOR = RGB(71, 85, 105);
+constexpr COLORREF SCROLL_THUMB_HOVER = RGB(100, 116, 139);
+constexpr COLORREF SCROLL_THUMB_DRAG = RGB(148, 163, 184);
+
+constexpr int SCROLLBAR_WIDTH = 17;
+constexpr int SCROLLBAR_THUMB_WIDTH = 6;
+constexpr int SCROLLBAR_MIN_THUMB = 18;
+
+const wchar_t* CUSTOM_SCROLLBAR_CLASS =
+L"AOICustomLogScrollBar";
+
+void UpdateCustomScrollBar();
+
 // ============================================================
 // GLOBAL WORKER STATE
 // ============================================================
@@ -61,7 +112,6 @@ std::atomic<SOCKET> g_activeSocket(INVALID_SOCKET);
 
 std::thread g_workerThread;
 
-// Server response state
 static std::atomic<bool> g_responseReceived(false);
 static std::atomic<bool> g_receiverFinished(false);
 
@@ -69,16 +119,52 @@ static std::mutex g_responseMutex;
 static std::string g_serverResponse;
 
 // ============================================================
-// COLOR - SAME AS SERVER UI
+// AOI ERROR RESET LIMIT
 // ============================================================
 
-const COLORREF UI_COLOR_BACKGROUND = RGB(25, 28, 34);
-const COLORREF UI_COLOR_PANEL = RGB(34, 38, 45);
-const COLORREF UI_COLOR_TEXT = RGB(230, 233, 238);
-const COLORREF UI_COLOR_MUTED = RGB(145, 153, 165);
-const COLORREF UI_COLOR_GREEN = RGB(70, 210, 130);
-const COLORREF UI_COLOR_RED = RGB(235, 85, 85);
-const COLORREF UI_COLOR_BLUE = RGB(75, 145, 235);
+// Chỉ RESET tối đa 5 popup liên tiếp có cùng mã lỗi.
+// Khi mã lỗi thay đổi, bộ đếm bắt đầu lại từ 0.
+static std::string g_lastResetErrorCode;
+static int g_sameErrorResetCount = 0;
+static bool g_resetLimitLogWritten = false;
+static bool g_resetLimitBlockedThisCheck = false;
+
+bool ShouldAllowResetForError(const std::string& errorCode)
+{
+    if (errorCode.empty())
+        return false;
+
+    if (errorCode != g_lastResetErrorCode)
+    {
+        g_lastResetErrorCode = errorCode;
+        g_sameErrorResetCount = 0;
+        g_resetLimitLogWritten = false;
+    }
+
+    if (g_sameErrorResetCount >= 5)
+    {
+        if (!g_resetLimitLogWritten)
+        {
+            AOILogger::Info(
+                "RESET limit reached for " + errorCode +
+                " (5 times). Waiting for a different error code."
+            );
+            g_resetLimitLogWritten = true;
+        }
+
+        g_resetLimitBlockedThisCheck = true;
+        return false;
+    }
+
+    ++g_sameErrorResetCount;
+
+    AOILogger::Info(
+        "RESET count for " + errorCode + ": " +
+        std::to_string(g_sameErrorResetCount) + "/5."
+    );
+
+    return true;
+}
 
 // ============================================================
 // STRING CONVERSION
@@ -90,12 +176,9 @@ std::wstring Utf8ToWide(const std::string& text)
         return L"";
 
     int size = MultiByteToWideChar(
-        CP_UTF8,
-        0,
-        text.c_str(),
-        -1,
-        nullptr,
-        0
+        CP_UTF8, 0,
+        text.c_str(), -1,
+        nullptr, 0
     );
 
     if (size <= 0)
@@ -104,12 +187,9 @@ std::wstring Utf8ToWide(const std::string& text)
     std::vector<wchar_t> buffer(size);
 
     MultiByteToWideChar(
-        CP_UTF8,
-        0,
-        text.c_str(),
-        -1,
-        buffer.data(),
-        size
+        CP_UTF8, 0,
+        text.c_str(), -1,
+        buffer.data(), size
     );
 
     return std::wstring(buffer.data());
@@ -121,14 +201,10 @@ std::string WideToUtf8(const std::wstring& text)
         return "";
 
     int size = WideCharToMultiByte(
-        CP_UTF8,
-        0,
-        text.c_str(),
-        -1,
-        nullptr,
-        0,
-        nullptr,
-        nullptr
+        CP_UTF8, 0,
+        text.c_str(), -1,
+        nullptr, 0,
+        nullptr, nullptr
     );
 
     if (size <= 0)
@@ -137,68 +213,577 @@ std::string WideToUtf8(const std::wstring& text)
     std::vector<char> buffer(size);
 
     WideCharToMultiByte(
-        CP_UTF8,
-        0,
-        text.c_str(),
-        -1,
-        buffer.data(),
-        size,
-        nullptr,
-        nullptr
+        CP_UTF8, 0,
+        text.c_str(), -1,
+        buffer.data(), size,
+        nullptr, nullptr
     );
 
     return std::string(buffer.data());
 }
 
 // ============================================================
-// UI LOGGING
+// LOG SYSTEM - SAME AS SERVER
 // ============================================================
 
 void AppendLogToUI(const std::string& message)
 {
-    if (!g_mainWindow || !IsWindow(g_mainWindow))
-        return;
+    SYSTEMTIME st;
+    GetLocalTime(&st);
 
-    std::wstring* logText = new std::wstring(
-        Utf8ToWide(message) + L"\r\n"
-    );
+    std::wstringstream stream;
 
-    if (!PostMessageW(
-        g_mainWindow,
-        WM_APP_LOG,
-        0,
-        reinterpret_cast<LPARAM>(logText)
-    ))
+    stream
+        << std::setfill(L'0')
+        << std::setw(2) << st.wHour << L":"
+        << std::setw(2) << st.wMinute << L":"
+        << std::setw(2) << st.wSecond
+        << L"\n"
+        << Utf8ToWide(message)
+        << L"\n";
+
+    std::wstring* logText =
+        new std::wstring(stream.str());
+
+    HWND window = g_mainWindow;
+
+    if (window && IsWindow(window))
+    {
+        if (!PostMessageW(
+            window,
+            WM_APP_LOG,
+            0,
+            reinterpret_cast<LPARAM>(logText)))
+        {
+            delete logText;
+        }
+    }
+    else
     {
         delete logText;
     }
 }
 
-void AppendLogText(const std::wstring& message)
+// ============================================================
+// COLORED LOG
+// ============================================================
+
+void AppendColoredText(
+    const std::wstring& text,
+    COLORREF color,
+    LONG fontSize = 200)
 {
-    if (!g_logEdit)
+    if (!g_logEdit || text.empty())
         return;
+
+    LONG length = GetWindowTextLengthW(g_logEdit);
 
     SendMessageW(
         g_logEdit,
         EM_SETSEL,
-        static_cast<WPARAM>(-1),
-        static_cast<LPARAM>(-1)
+        length,
+        length
+    );
+
+    CHARFORMAT2W format{};
+
+    format.cbSize = sizeof(format);
+
+    format.dwMask =
+        CFM_COLOR |
+        CFM_FACE |
+        CFM_SIZE;
+
+    format.crTextColor = color;
+    format.yHeight = fontSize;
+
+    lstrcpynW(
+        format.szFaceName,
+        L"Segoe UI",
+        LF_FACESIZE
+    );
+
+    SendMessageW(
+        g_logEdit,
+        EM_SETCHARFORMAT,
+        SCF_SELECTION,
+        reinterpret_cast<LPARAM>(&format)
     );
 
     SendMessageW(
         g_logEdit,
         EM_REPLACESEL,
         FALSE,
-        reinterpret_cast<LPARAM>(message.c_str())
+        reinterpret_cast<LPARAM>(text.c_str())
     );
 
     SendMessageW(
         g_logEdit,
         EM_SCROLLCARET,
-        0,
-        0
+        0, 0
     );
+}
+
+COLORREF GetLogMessageColor(
+    const std::wstring& message)
+{
+    if (message.find(L"[ERROR]") != std::wstring::npos ||
+        message.find(L"failed") != std::wstring::npos ||
+        message.find(L"Failed") != std::wstring::npos)
+    {
+        return COLOR_RED;
+    }
+
+    if (message.find(L"[WARNING]") != std::wstring::npos)
+        return COLOR_YELLOW;
+
+    if (message.find(L"Connected to Server") != std::wstring::npos ||
+        message.find(L"LAUNCH_OK") != std::wstring::npos)
+    {
+        return COLOR_BLUE;
+    }
+
+    return RGB(74, 222, 128);
+}
+
+void AppendLog(const std::wstring& text)
+{
+    if (!g_logEdit)
+        return;
+
+    size_t separator = text.find(L'\n');
+
+    if (separator == std::wstring::npos)
+    {
+        AppendColoredText(text, COLOR_LOG_TIME);
+        return;
+    }
+
+    std::wstring timestamp =
+        text.substr(0, separator);
+
+    std::wstring message =
+        text.substr(separator + 1);
+
+    while (!message.empty() &&
+        (message.back() == L'\n' ||
+            message.back() == L'\r'))
+    {
+        message.pop_back();
+    }
+
+    AppendColoredText(
+        timestamp + L"\r\n",
+        COLOR_LOG_TIME,
+        160
+    );
+
+    AppendColoredText(
+        message + L"\r\n\r\n",
+        GetLogMessageColor(message),
+        200
+    );
+
+    ShowScrollBar(g_logEdit, SB_VERT, FALSE);
+    UpdateCustomScrollBar();
+}
+
+// ============================================================
+// UI DRAWING HELPERS
+// ============================================================
+
+void DrawText(
+    HDC hdc,
+    const wchar_t* text,
+    int x,
+    int y,
+    HFONT font,
+    COLORREF color)
+{
+    SetBkMode(hdc, TRANSPARENT);
+    SetTextColor(hdc, color);
+
+    HFONT oldFont = static_cast<HFONT>(
+        SelectObject(hdc, font)
+        );
+
+    TextOutW(
+        hdc, x, y,
+        text,
+        static_cast<int>(lstrlenW(text))
+    );
+
+    SelectObject(hdc, oldFont);
+}
+
+void DrawRoundedRect(
+    HDC hdc,
+    int left,
+    int top,
+    int right,
+    int bottom,
+    int radius,
+    COLORREF color)
+{
+    HBRUSH brush = CreateSolidBrush(color);
+
+    HBRUSH oldBrush = static_cast<HBRUSH>(
+        SelectObject(hdc, brush)
+        );
+
+    HPEN pen = CreatePen(PS_NULL, 0, color);
+
+    HPEN oldPen = static_cast<HPEN>(
+        SelectObject(hdc, pen)
+        );
+
+    RoundRect(
+        hdc,
+        left, top,
+        right, bottom,
+        radius, radius
+    );
+
+    SelectObject(hdc, oldBrush);
+    SelectObject(hdc, oldPen);
+
+    DeleteObject(brush);
+    DeleteObject(pen);
+}
+
+void DrawCircle(
+    HDC hdc,
+    int x,
+    int y,
+    int radius,
+    COLORREF color)
+{
+    HBRUSH brush = CreateSolidBrush(color);
+
+    HBRUSH oldBrush = static_cast<HBRUSH>(
+        SelectObject(hdc, brush)
+        );
+
+    HPEN pen = CreatePen(PS_NULL, 0, color);
+
+    HPEN oldPen = static_cast<HPEN>(
+        SelectObject(hdc, pen)
+        );
+
+    Ellipse(
+        hdc,
+        x - radius,
+        y - radius,
+        x + radius,
+        y + radius
+    );
+
+    SelectObject(hdc, oldBrush);
+    SelectObject(hdc, oldPen);
+
+    DeleteObject(brush);
+    DeleteObject(pen);
+}
+
+COLORREF BlendColor(
+    COLORREF from,
+    COLORREF to,
+    float progress)
+{
+    if (progress < 0.0f)
+        progress = 0.0f;
+
+    if (progress > 1.0f)
+        progress = 1.0f;
+
+    int r = static_cast<int>(
+        GetRValue(from) +
+        (GetRValue(to) - GetRValue(from)) * progress
+        );
+
+    int g = static_cast<int>(
+        GetGValue(from) +
+        (GetGValue(to) - GetGValue(from)) * progress
+        );
+
+    int b = static_cast<int>(
+        GetBValue(from) +
+        (GetBValue(to) - GetBValue(from)) * progress
+        );
+
+    return RGB(r, g, b);
+}
+
+// ============================================================
+// SWITCH ANIMATION
+// ============================================================
+
+void AnimateSwitch(bool turnOn)
+{
+    g_switchTarget = turnOn ? 1.0f : 0.0f;
+
+    if (g_mainWindow)
+    {
+        SetTimer(
+            g_mainWindow,
+            SWITCH_TIMER_ID,
+            SWITCH_TIMER_INTERVAL,
+            nullptr
+        );
+    }
+}
+
+// ============================================================
+// DRAW CLIENT UI
+// ============================================================
+
+void DrawClientUI(HDC hdc)
+{
+    RECT rect{
+        0, 0,
+        CLIENT_WIDTH,
+        CLIENT_HEIGHT
+    };
+
+    FillRect(hdc, &rect, g_backgroundBrush);
+
+    bool running = g_clientRunning.load();
+
+    bool stopping =
+        !running && g_workerActive.load();
+
+    // --------------------------------------------------------
+    // HEADER
+    // --------------------------------------------------------
+
+    DrawText(
+        hdc,
+        L"AOI CLIENT",
+        12, 14,
+        g_fontTitle,
+        COLOR_TEXT
+    );
+
+    DrawRoundedRect(
+        hdc,
+        365, 12,
+        468, 30,
+        12,
+        running
+        ? COLOR_GREEN_LIGHT
+        : RGB(243, 244, 246)
+    );
+
+    SetBkMode(hdc, TRANSPARENT);
+
+    SetTextColor(
+        hdc,
+        running ? COLOR_GREEN : COLOR_MUTED
+    );
+
+    HFONT oldFont = static_cast<HFONT>(
+        SelectObject(hdc, g_fontSmall)
+        );
+
+    RECT badgeRect{ 365, 12, 468, 30 };
+
+    DrawTextW(
+        hdc,
+        running ? L"CLIENT ON" : L"CLIENT OFF",
+        -1,
+        &badgeRect,
+        DT_CENTER | DT_VCENTER | DT_SINGLELINE
+    );
+
+    SelectObject(hdc, oldFont);
+
+    // --------------------------------------------------------
+    // HEADER SEPARATOR
+    // --------------------------------------------------------
+
+    HPEN separatorPen = CreatePen(
+        PS_SOLID,
+        1,
+        COLOR_SEPARATOR
+    );
+
+    HPEN oldPen = static_cast<HPEN>(
+        SelectObject(hdc, separatorPen)
+        );
+
+    MoveToEx(hdc, 12, 44, nullptr);
+    LineTo(hdc, 468, 44);
+
+    SelectObject(hdc, oldPen);
+
+    // --------------------------------------------------------
+    // STATUS
+    // --------------------------------------------------------
+
+    DrawText(
+        hdc,
+        L"Status",
+        20, 62,
+        g_fontNormal,
+        RGB(55, 65, 81)
+    );
+
+    COLORREF statusColor =
+        running ? COLOR_GREEN :
+        stopping ? COLOR_YELLOW :
+        COLOR_MUTED;
+
+    DrawCircle(
+        hdc,
+        425, 72,
+        4,
+        statusColor
+    );
+
+    SetBkMode(hdc, TRANSPARENT);
+    SetTextColor(hdc, statusColor);
+
+    oldFont = static_cast<HFONT>(
+        SelectObject(hdc, g_fontNormal)
+        );
+
+    RECT statusRect{ 435, 60, 468, 84 };
+
+    DrawTextW(
+        hdc,
+        running ? L"ON" :
+        stopping ? L"..." :
+        L"OFF",
+        -1,
+        &statusRect,
+        DT_RIGHT | DT_VCENTER | DT_SINGLELINE
+    );
+
+    SelectObject(hdc, oldFont);
+
+    // --------------------------------------------------------
+    // SERVER IP
+    // --------------------------------------------------------
+
+    DrawText(
+        hdc,
+        L"Server IP:",
+        20, 98,
+        g_fontNormal,
+        RGB(55, 65, 81)
+    );
+
+    // Rounded border for the borderless Server IP edit.
+    // Draw behind the edit control; keep the log and switch unchanged.
+    bool ipFocused = g_ipEdit && GetFocus() == g_ipEdit;
+    COLORREF ipBorder = running ? RGB(203, 213, 225) :
+        ipFocused ? RGB(59, 130, 246) : RGB(203, 213, 225);
+    DrawRoundedRect(hdc, 95, 89, 355, 123, 10, ipBorder);
+    DrawRoundedRect(hdc, 96, 90, 354, 122, 8, RGB(255, 255, 255));
+
+    // --------------------------------------------------------
+    // ANIMATED SWITCH
+    // --------------------------------------------------------
+
+    COLORREF switchColor = BlendColor(
+        RGB(209, 213, 219),
+        COLOR_GREEN,
+        g_switchProgress
+    );
+
+    DrawRoundedRect(
+        hdc,
+        420, 94,
+        468, 116,
+        22,
+        switchColor
+    );
+
+    int knobX = static_cast<int>(
+        432 + (456 - 432) * g_switchProgress
+        );
+
+    DrawCircle(
+        hdc,
+        knobX,
+        105,
+        8,
+        RGB(255, 255, 255)
+    );
+
+    // --------------------------------------------------------
+    // SECOND SEPARATOR
+    // --------------------------------------------------------
+
+    oldPen = static_cast<HPEN>(
+        SelectObject(hdc, separatorPen)
+        );
+
+    MoveToEx(hdc, 12, 132, nullptr);
+    LineTo(hdc, 468, 132);
+
+    SelectObject(hdc, oldPen);
+    DeleteObject(separatorPen);
+
+    // --------------------------------------------------------
+    // LOG TITLE
+    // --------------------------------------------------------
+
+    DrawText(
+        hdc,
+        L"Logs",
+        12, 143,
+        g_fontNormal,
+        COLOR_TEXT
+    );
+
+    // --------------------------------------------------------
+    // LOG BACKGROUND
+    // --------------------------------------------------------
+
+    DrawRoundedRect(
+        hdc,
+        12, 166,
+        468, 311,
+        14,
+        COLOR_LOG_BACKGROUND
+    );
+
+    // --------------------------------------------------------
+    // FOOTER
+    // --------------------------------------------------------
+
+    oldFont = static_cast<HFONT>(
+        SelectObject(hdc, g_fontSmall)
+        );
+
+    const wchar_t* footerText =
+        L"Copyright by Sbtxh";
+
+    SIZE footerSize{};
+
+    GetTextExtentPoint32W(
+        hdc,
+        footerText,
+        static_cast<int>(wcslen(footerText)),
+        &footerSize
+    );
+
+    int footerX =
+        (CLIENT_WIDTH - footerSize.cx) / 2;
+
+    SetBkMode(hdc, TRANSPARENT);
+    SetTextColor(hdc, RGB(150, 150, 150));
+
+    TextOutW(
+        hdc,
+        footerX,
+        317,
+        footerText,
+        static_cast<int>(wcslen(footerText))
+    );
+
+    SelectObject(hdc, oldFont);
 }
 
 // ============================================================
@@ -221,10 +806,12 @@ SOCKET ConnectToServer(const std::string& serverIP)
 
     g_activeSocket = sock;
 
-    sockaddr_in serverAddress = {};
+    sockaddr_in serverAddress{};
 
     serverAddress.sin_family = AF_INET;
-    serverAddress.sin_port = htons(AOIConfig::SERVER_PORT);
+
+    serverAddress.sin_port =
+        htons(AOIConfig::SERVER_PORT);
 
     if (inet_pton(
         AF_INET,
@@ -261,6 +848,7 @@ SOCKET ConnectToServer(const std::string& serverIP)
     if (!g_clientRunning)
     {
         shutdown(sock, SD_BOTH);
+
         g_activeSocket = INVALID_SOCKET;
         closesocket(sock);
 
@@ -283,7 +871,10 @@ void ServerReceiverThread(SOCKET sock)
     if (AOINetwork::ReceiveLine(sock, response))
     {
         {
-            std::lock_guard<std::mutex> lock(g_responseMutex);
+            std::lock_guard<std::mutex> lock(
+                g_responseMutex
+            );
+
             g_serverResponse = response;
         }
 
@@ -315,7 +906,11 @@ bool MonitorAdditionalPopups()
     if (!g_clientRunning)
         return false;
 
-    if (AOIReset::ClickReset(false))
+    g_resetLimitBlockedThisCheck = false;
+
+    if (AOIReset::ClickReset(
+        true,
+        ShouldAllowResetForError))
     {
         AOILogger::Info(
             "Additional popup detected. RESET clicked."
@@ -325,6 +920,11 @@ bool MonitorAdditionalPopups()
 
         return true;
     }
+
+    // Popup đã bị chặn do vượt giới hạn: vẫn phải hoãn START,
+    // không được xem như màn hình đã sạch popup.
+    if (g_resetLimitBlockedThisCheck)
+        return true;
 
     return false;
 }
@@ -350,8 +950,7 @@ bool WaitForLauncherWhileMonitoring()
 
     while (
         g_clientRunning &&
-        GetTickCount64() - startTime < waitTime
-        )
+        GetTickCount64() - startTime < waitTime)
     {
         MonitorAdditionalPopups();
 
@@ -377,9 +976,7 @@ void CloseServerConnection(
     std::thread& receiverThread)
 {
     if (receiverThread.joinable())
-    {
         receiverThread.join();
-    }
 
     if (sock != INVALID_SOCKET)
     {
@@ -401,7 +998,7 @@ void CloseServerConnection(
 
 void ClientWorker(const std::string serverIP)
 {
-    WSADATA wsaData = {};
+    WSADATA wsaData{};
 
     if (WSAStartup(
         MAKEWORD(2, 2),
@@ -416,8 +1013,7 @@ void ClientWorker(const std::string serverIP)
         PostMessageW(
             g_mainWindow,
             WM_APP_WORKER_STOPPED,
-            0,
-            0
+            0, 0
         );
 
         return;
@@ -426,20 +1022,18 @@ void ClientWorker(const std::string serverIP)
     AOILogger::Info("AOI Recovery Client started.");
     AOILogger::Info("Monitoring AOI popups...");
 
-    // ========================================================
-    // RECOVERY STATE
-    // ========================================================
-
     bool recoveryCycleActive = false;
     bool launchWaitCompleted = false;
     bool startPending = false;
 
-    SOCKET serverSocket = INVALID_SOCKET;
-    std::thread receiverThread;
+    g_lastResetErrorCode.clear();
+    g_sameErrorResetCount = 0;
+    g_resetLimitLogWritten = false;
+    g_resetLimitBlockedThisCheck = false;
 
-    // ========================================================
-    // MAIN MONITORING LOOP
-    // ========================================================
+    SOCKET serverSocket = INVALID_SOCKET;
+
+    std::thread receiverThread;
 
     while (g_clientRunning)
     {
@@ -449,14 +1043,14 @@ void ClientWorker(const std::string serverIP)
 
         if (!recoveryCycleActive)
         {
-            if (AOIReset::ClickReset(true))
+            if (AOIReset::ClickReset(
+                true,
+                ShouldAllowResetForError))
             {
                 if (!g_clientRunning)
                     break;
 
-                AOILogger::Info(
-                    "Allowed error detected."
-                );
+                AOILogger::Info("Allowed error detected.");
 
                 AOILogger::Info(
                     "First popup RESET clicked."
@@ -468,10 +1062,6 @@ void ClientWorker(const std::string serverIP)
 
                 if (!g_clientRunning)
                     break;
-
-                // --------------------------------------------
-                // CONNECT TO SERVER
-                // --------------------------------------------
 
                 serverSocket = ConnectToServer(serverIP);
 
@@ -492,20 +1082,16 @@ void ClientWorker(const std::string serverIP)
                     continue;
                 }
 
-                // --------------------------------------------
-                // SEND RECOVER
-                // --------------------------------------------
-
                 if (!AOINetwork::SendLine(
                     serverSocket,
-                    "RECOVER"
-                ))
+                    "RECOVER"))
                 {
                     AOILogger::Error(
                         "Failed to send RECOVER."
                     );
 
                     closesocket(serverSocket);
+
                     serverSocket = INVALID_SOCKET;
                     g_activeSocket = INVALID_SOCKET;
 
@@ -520,21 +1106,16 @@ void ClientWorker(const std::string serverIP)
                     "RECOVER sent to Server."
                 );
 
-                // --------------------------------------------
-                // RESET RESPONSE STATE
-                // --------------------------------------------
-
                 g_responseReceived = false;
                 g_receiverFinished = false;
 
                 {
-                    std::lock_guard<std::mutex> lock(g_responseMutex);
+                    std::lock_guard<std::mutex> lock(
+                        g_responseMutex
+                    );
+
                     g_serverResponse.clear();
                 }
-
-                // --------------------------------------------
-                // START RECEIVER THREAD
-                // --------------------------------------------
 
                 receiverThread = std::thread(
                     ServerReceiverThread,
@@ -551,10 +1132,6 @@ void ClientWorker(const std::string serverIP)
         {
             bool additionalPopupHandled = false;
 
-            // -----------------------------------------------
-            // MONITOR ADDITIONAL POPUPS
-            // -----------------------------------------------
-
             if (!g_responseReceived && !g_receiverFinished)
             {
                 additionalPopupHandled =
@@ -564,16 +1141,19 @@ void ClientWorker(const std::string serverIP)
             if (!g_clientRunning)
                 break;
 
-            // =================================================
-            // STATE 2.1: SERVER RESPONSE RECEIVED
-            // =================================================
+            // ------------------------------------------------
+            // SERVER RESPONSE
+            // ------------------------------------------------
 
             if (g_responseReceived && !launchWaitCompleted)
             {
                 std::string response;
 
                 {
-                    std::lock_guard<std::mutex> lock(g_responseMutex);
+                    std::lock_guard<std::mutex> lock(
+                        g_responseMutex
+                    );
+
                     response = g_serverResponse;
                 }
 
@@ -608,38 +1188,28 @@ void ClientWorker(const std::string serverIP)
                     startPending = false;
                     recoveryCycleActive = false;
                     launchWaitCompleted = false;
-
-                    AOILogger::Info(
-                        "Recovery cycle reset. "
-                        "Monitoring for the next allowed error."
-                    );
                 }
                 else
                 {
                     AOILogger::Error(
-                        "Unexpected Server response: " + response
+                        "Unexpected Server response: " +
+                        response
                     );
 
                     startPending = false;
                     recoveryCycleActive = false;
                     launchWaitCompleted = false;
-
-                    AOILogger::Info(
-                        "Recovery cycle reset. "
-                        "Monitoring for the next allowed error."
-                    );
                 }
             }
 
-            // =================================================
-            // STATE 2.2: SERVER DISCONNECTED
-            // =================================================
+            // ------------------------------------------------
+            // SERVER DISCONNECTED
+            // ------------------------------------------------
 
             else if (
                 !g_responseReceived &&
                 g_receiverFinished &&
-                !launchWaitCompleted
-                )
+                !launchWaitCompleted)
             {
                 AOILogger::Error(
                     "Server disconnected without a response."
@@ -655,14 +1225,13 @@ void ClientWorker(const std::string serverIP)
                 launchWaitCompleted = false;
 
                 AOILogger::Info(
-                    "Recovery cycle reset. "
-                    "Monitoring for the next allowed error."
+                    "Recovery cycle reset."
                 );
             }
 
-            // =================================================
-            // STATE 3: WAITING FOR F4X START
-            // =================================================
+            // ------------------------------------------------
+            // F4X START
+            // ------------------------------------------------
 
             if (launchWaitCompleted && startPending)
             {
@@ -677,9 +1246,13 @@ void ClientWorker(const std::string serverIP)
 
                 if (additionalPopupHandled)
                 {
-                    AOILogger::Info(
-                        "Popup handled. START postponed."
-                    );
+                    // Không ghi log lặp khi popup bị giữ lại do vượt giới hạn.
+                    if (!g_resetLimitBlockedThisCheck)
+                    {
+                        AOILogger::Info(
+                            "Popup handled. START postponed."
+                        );
+                    }
                 }
                 else
                 {
@@ -746,8 +1319,7 @@ void ClientWorker(const std::string serverIP)
     PostMessageW(
         g_mainWindow,
         WM_APP_WORKER_STOPPED,
-        0,
-        0
+        0, 0
     );
 }
 
@@ -759,6 +1331,9 @@ void StartClient()
 {
     if (g_workerActive)
         return;
+
+    if (g_workerThread.joinable())
+        g_workerThread.join();
 
     int length = GetWindowTextLengthW(g_ipEdit);
 
@@ -775,7 +1350,11 @@ void StartClient()
     if (ipWide.empty())
     {
         ipWide = L"1.1.1.1";
-        SetWindowTextW(g_ipEdit, ipWide.c_str());
+
+        SetWindowTextW(
+            g_ipEdit,
+            ipWide.c_str()
+        );
     }
 
     std::string serverIP = WideToUtf8(ipWide);
@@ -784,7 +1363,10 @@ void StartClient()
     g_receiverFinished = false;
 
     {
-        std::lock_guard<std::mutex> lock(g_responseMutex);
+        std::lock_guard<std::mutex> lock(
+            g_responseMutex
+        );
+
         g_serverResponse.clear();
     }
 
@@ -793,7 +1375,9 @@ void StartClient()
 
     EnableWindow(g_ipEdit, FALSE);
 
-    InvalidateRect(g_mainWindow, nullptr, TRUE);
+    AnimateSwitch(true);
+
+    InvalidateRect(g_mainWindow, nullptr, FALSE);
 
     g_workerThread = std::thread(
         ClientWorker,
@@ -819,248 +1403,512 @@ void StopClient()
         shutdown(sock, SD_BOTH);
     }
 
-    InvalidateRect(g_mainWindow, nullptr, TRUE);
+    AnimateSwitch(false);
+
+    InvalidateRect(g_mainWindow, nullptr, FALSE);
 }
 
-// ============================================================
-// DRAW UI
-// ============================================================
 
-void DrawClientUI(HDC hdc)
+int GetLogTotalLines()
 {
-    RECT clientRect{
-        0, 0,
-        CLIENT_WIDTH,
-        CLIENT_HEIGHT
-    };
+    if (!g_logEdit)
+        return 0;
 
-    HBRUSH background = CreateSolidBrush(UI_COLOR_BACKGROUND);
-    FillRect(hdc, &clientRect, background);
-    DeleteObject(background);
+    return static_cast<int>(
+        SendMessageW(g_logEdit, EM_GETLINECOUNT, 0, 0)
+        );
+}
 
-    SetBkMode(hdc, TRANSPARENT);
+int GetLogVisibleLines()
+{
+    if (!g_logEdit)
+        return 1;
 
-    // --------------------------------------------------------
-    // HEADER
-    // --------------------------------------------------------
-
-    HFONT oldFont = (HFONT)SelectObject(hdc, g_fontTitle);
-    SetTextColor(hdc, UI_COLOR_TEXT);
-
-    TextOutW(hdc, 12, 12, L"AOI CLIENT", 10);
-
-    SelectObject(hdc, oldFont);
-
-    // Client badge
-    RECT badgeRect{ 365, 12, 468, 30 };
-
-    HBRUSH badgeBrush = CreateSolidBrush(UI_COLOR_PANEL);
-    FillRect(hdc, &badgeRect, badgeBrush);
-    DeleteObject(badgeBrush);
-
-    oldFont = (HFONT)SelectObject(hdc, g_fontSmall);
-    SetTextColor(hdc, UI_COLOR_GREEN);
-
-    DrawTextW(
-        hdc,
-        L"CLIENT",
-        -1,
-        &badgeRect,
-        DT_CENTER | DT_VCENTER | DT_SINGLELINE
+    RECT rc{};
+    SendMessageW(
+        g_logEdit,
+        EM_GETRECT,
+        0,
+        reinterpret_cast<LPARAM>(&rc)
     );
 
-    SelectObject(hdc, oldFont);
-
-    // Header separator
-    HPEN separatorPen = CreatePen(
-        PS_SOLID,
-        1,
-        RGB(58, 64, 74)
-    );
-
-    HPEN oldPen = (HPEN)SelectObject(hdc, separatorPen);
-
-    MoveToEx(hdc, 12, 44, nullptr);
-    LineTo(hdc, 468, 44);
-
-    // --------------------------------------------------------
-    // STATUS
-    // --------------------------------------------------------
-
-    oldFont = (HFONT)SelectObject(hdc, g_fontNormal);
-    SetTextColor(hdc, UI_COLOR_TEXT);
-
-    TextOutW(hdc, 20, 62, L"Client Status", 13);
-
-    bool running = g_clientRunning.load();
-    bool stopping = g_workerActive.load() && !running;
-
-    if (stopping)
-    {
-        SetTextColor(hdc, UI_COLOR_MUTED);
-        TextOutW(hdc, 370, 62, L"STOPPING", 8);
-    }
-    else
-    {
-        SetTextColor(
-            hdc,
-            running ? UI_COLOR_GREEN : UI_COLOR_RED
+    HFONT hFont = reinterpret_cast<HFONT>(
+        SendMessageW(g_logEdit, WM_GETFONT, 0, 0)
         );
 
-        TextOutW(
-            hdc,
-            390,
-            62,
-            running ? L"ON" : L"OFF",
-            running ? 2 : 3
+    HDC hdc = GetDC(g_logEdit);
+
+    if (!hdc)
+        return 1;
+
+    HFONT oldFont = nullptr;
+
+    if (hFont)
+        oldFont = static_cast<HFONT>(SelectObject(hdc, hFont));
+
+    TEXTMETRICW tm{};
+    GetTextMetricsW(hdc, &tm);
+
+    if (oldFont)
+        SelectObject(hdc, oldFont);
+
+    ReleaseDC(g_logEdit, hdc);
+
+    int lineHeight = tm.tmHeight + tm.tmExternalLeading;
+
+    if (lineHeight <= 0)
+        return 1;
+
+    int textHeight = rc.bottom - rc.top;
+
+    int visibleLines = textHeight / lineHeight;
+
+    if (visibleLines < 1)
+        visibleLines = 1;
+
+    return visibleLines;
+}
+
+int GetLogFirstVisibleLine()
+{
+    if (!g_logEdit)
+        return 0;
+
+    return static_cast<int>(
+        SendMessageW(g_logEdit, EM_GETFIRSTVISIBLELINE, 0, 0)
+        );
+}
+
+RECT GetCustomThumbRect(HWND hwnd)
+{
+    RECT rc{};
+    GetClientRect(hwnd, &rc);
+
+    RECT thumb{};
+
+    int height = rc.bottom - rc.top;
+    int trackHeight = height - 8;
+
+    if (trackHeight <= 0)
+        return thumb;
+
+    int totalLines = GetLogTotalLines();
+    int visibleLines = GetLogVisibleLines();
+
+    if (totalLines <= visibleLines)
+        return thumb;
+
+    int maxPosition = totalLines - visibleLines;
+
+    int thumbHeight =
+        (trackHeight * visibleLines) / totalLines;
+
+    if (thumbHeight < SCROLLBAR_MIN_THUMB)
+        thumbHeight = SCROLLBAR_MIN_THUMB;
+
+    if (thumbHeight > trackHeight)
+        thumbHeight = trackHeight;
+
+    int available = trackHeight - thumbHeight;
+
+    int position = GetLogFirstVisibleLine();
+
+    if (position < 0)
+        position = 0;
+
+    if (position > maxPosition)
+        position = maxPosition;
+
+    int thumbTop = 4;
+
+    if (maxPosition > 0)
+    {
+        thumbTop +=
+            (available * position) / maxPosition;
+    }
+
+    thumb.left =
+        (rc.right - SCROLLBAR_THUMB_WIDTH) / 2;
+
+    thumb.right =
+        thumb.left + SCROLLBAR_THUMB_WIDTH;
+
+    thumb.top = thumbTop;
+    thumb.bottom = thumbTop + thumbHeight;
+
+    return thumb;
+}
+
+void ScrollToPosition(int position)
+{
+    if (!g_logEdit)
+        return;
+
+    int total = GetLogTotalLines();
+    int visible = GetLogVisibleLines();
+
+    int maxPosition = total - visible;
+
+    if (maxPosition < 0)
+        maxPosition = 0;
+
+    if (position < 0)
+        position = 0;
+
+    if (position > maxPosition)
+        position = maxPosition;
+
+    int current = GetLogFirstVisibleLine();
+
+    int delta = position - current;
+
+    if (delta != 0)
+    {
+        SendMessageW(
+            g_logEdit,
+            EM_LINESCROLL,
+            0,
+            delta
         );
     }
 
-    // Status indicator
-    HBRUSH statusBrush = CreateSolidBrush(
-        stopping
-        ? UI_COLOR_MUTED
-        : (running ? UI_COLOR_GREEN : UI_COLOR_RED)
+    if (g_customScrollBar)
+    {
+        InvalidateRect(
+            g_customScrollBar,
+            nullptr,
+            FALSE
+        );
+    }
+}
+
+void UpdateCustomScrollBar()
+{
+    if (!g_customScrollBar || !g_logEdit)
+        return;
+
+    SCROLLINFO si{};
+    si.cbSize = sizeof(si);
+    si.fMask = SIF_ALL;
+
+    GetScrollInfo(g_logEdit, SB_VERT, &si);
+
+    int totalRange = si.nMax - si.nMin + 1;
+
+    bool needed =
+        totalRange > static_cast<int>(si.nPage);
+
+    ShowWindow(
+        g_customScrollBar,
+        needed ? SW_SHOW : SW_HIDE
     );
 
-    HBRUSH previousBrush = (HBRUSH)SelectObject(
-        hdc,
-        statusBrush
+    ShowScrollBar(g_logEdit, SB_VERT, FALSE);
+
+    InvalidateRect(
+        g_customScrollBar,
+        nullptr,
+        FALSE
+    );
+}
+
+void HandleLogMouseWheel(WPARAM wParam)
+{
+    if (!g_logEdit)
+        return;
+
+    int delta = GET_WHEEL_DELTA_WPARAM(wParam);
+
+    if (delta == 0)
+        return;
+
+    int lines = 3;
+
+    int current = GetLogFirstVisibleLine();
+
+    int direction = delta > 0 ? -1 : 1;
+
+    int steps = abs(delta) / WHEEL_DELTA;
+
+    if (steps < 1)
+        steps = 1;
+
+    ScrollToPosition(
+        current + direction * lines * steps
     );
 
-    Ellipse(hdc, 425, 68, 437, 80);
+    UpdateCustomScrollBar();
+}
 
-    SelectObject(hdc, previousBrush);
-    DeleteObject(statusBrush);
+LRESULT CALLBACK CustomScrollBarProc(
+    HWND hwnd,
+    UINT message,
+    WPARAM wParam,
+    LPARAM lParam)
+{
+    static bool hovered = false;
 
-    SelectObject(hdc, oldFont);
+    switch (message)
+    {
+    case WM_ERASEBKGND:
+        return 1;
 
-    // --------------------------------------------------------
-    // SERVER IP LABEL
-    // --------------------------------------------------------
+    case WM_PAINT:
+    {
+        PAINTSTRUCT ps{};
+        HDC hdc = BeginPaint(hwnd, &ps);
 
-    oldFont = (HFONT)SelectObject(hdc, g_fontNormal);
-    SetTextColor(hdc, UI_COLOR_MUTED);
+        RECT rc{};
+        GetClientRect(hwnd, &rc);
 
-    TextOutW(hdc, 20, 98, L"Server IP:", 10);
+        HBRUSH background =
+            CreateSolidBrush(SCROLL_TRACK_COLOR);
 
-    SelectObject(hdc, oldFont);
+        FillRect(hdc, &rc, background);
+        DeleteObject(background);
 
-    // --------------------------------------------------------
-    // SWITCH
-    // --------------------------------------------------------
+        RECT thumb = GetCustomThumbRect(hwnd);
 
-    RECT switchRect{ 420, 94, 468, 116 };
+        if (thumb.bottom > thumb.top)
+        {
+            COLORREF color =
+                g_scrollDragging
+                ? SCROLL_THUMB_DRAG
+                : hovered
+                ? SCROLL_THUMB_HOVER
+                : SCROLL_THUMB_COLOR;
 
-    HBRUSH switchBrush = CreateSolidBrush(
-        running
-        ? RGB(35, 120, 85)
-        : RGB(75, 80, 90)
+            HBRUSH brush = CreateSolidBrush(color);
+            HPEN pen = CreatePen(PS_NULL, 0, color);
+
+            HBRUSH oldBrush =
+                (HBRUSH)SelectObject(hdc, brush);
+
+            HPEN oldPen =
+                (HPEN)SelectObject(hdc, pen);
+
+            RoundRect(
+                hdc,
+                thumb.left,
+                thumb.top,
+                thumb.right,
+                thumb.bottom,
+                SCROLLBAR_THUMB_WIDTH,
+                SCROLLBAR_THUMB_WIDTH
+            );
+
+            SelectObject(hdc, oldBrush);
+            SelectObject(hdc, oldPen);
+
+            DeleteObject(brush);
+            DeleteObject(pen);
+        }
+
+        EndPaint(hwnd, &ps);
+        return 0;
+    }
+
+    case WM_MOUSEMOVE:
+    {
+        if (g_scrollDragging)
+        {
+            RECT rc{};
+            GetClientRect(hwnd, &rc);
+
+            RECT thumb = GetCustomThumbRect(hwnd);
+
+            int y = GET_Y_LPARAM(lParam);
+
+            int thumbHeight =
+                thumb.bottom - thumb.top;
+
+            int trackHeight =
+                rc.bottom - rc.top - 8;
+
+            int available =
+                trackHeight - thumbHeight;
+
+            int totalLines = GetLogTotalLines();
+            int visibleLines = GetLogVisibleLines();
+
+            int maxPosition =
+                totalLines - visibleLines;
+
+            if (maxPosition < 0)
+                maxPosition = 0;
+
+            if (available > 0 && maxPosition > 0)
+            {
+                int newTop =
+                    y - g_scrollDragOffset - 4;
+
+                if (newTop < 0)
+                    newTop = 0;
+
+                if (newTop > available)
+                    newTop = available;
+
+                int position =
+                    (newTop * maxPosition) / available;
+
+                ScrollToPosition(position);
+            }
+
+            return 0;
+        }
+
+        if (!hovered)
+        {
+            hovered = true;
+
+            TRACKMOUSEEVENT tme{};
+            tme.cbSize = sizeof(tme);
+            tme.dwFlags = TME_LEAVE;
+            tme.hwndTrack = hwnd;
+
+            TrackMouseEvent(&tme);
+
+            InvalidateRect(hwnd, nullptr, FALSE);
+        }
+
+        return 0;
+    }
+
+    case WM_MOUSELEAVE:
+    {
+        hovered = false;
+        InvalidateRect(hwnd, nullptr, FALSE);
+        return 0;
+    }
+
+    case WM_LBUTTONDOWN:
+    {
+        SetFocus(g_logEdit);
+
+        RECT thumb = GetCustomThumbRect(hwnd);
+
+        int y = GET_Y_LPARAM(lParam);
+
+        if (y >= thumb.top && y <= thumb.bottom)
+        {
+            g_scrollDragging = true;
+            g_scrollDragOffset = y - thumb.top;
+
+            SetCapture(hwnd);
+            InvalidateRect(hwnd, nullptr, FALSE);
+        }
+        else
+        {
+            int visibleLines = GetLogVisibleLines();
+            int currentPosition = GetLogFirstVisibleLine();
+
+            if (y < thumb.top)
+            {
+                ScrollToPosition(
+                    currentPosition - visibleLines
+                );
+            }
+            else
+            {
+                ScrollToPosition(
+                    currentPosition + visibleLines
+                );
+            }
+
+            UpdateCustomScrollBar();
+        }
+
+        return 0;
+    }
+
+    case WM_LBUTTONUP:
+    {
+        if (g_scrollDragging)
+        {
+            g_scrollDragging = false;
+
+            ReleaseCapture();
+
+            InvalidateRect(hwnd, nullptr, FALSE);
+            UpdateCustomScrollBar();
+        }
+
+        return 0;
+    }
+
+    case WM_CAPTURECHANGED:
+    {
+        g_scrollDragging = false;
+
+        InvalidateRect(hwnd, nullptr, FALSE);
+        return 0;
+    }
+
+    case WM_MOUSEWHEEL:
+    {
+        HandleLogMouseWheel(wParam);
+        return 0;
+    }
+    }
+
+    return DefWindowProcW(
+        hwnd,
+        message,
+        wParam,
+        lParam
     );
+}
 
-    previousBrush = (HBRUSH)SelectObject(
-        hdc,
-        switchBrush
+bool RegisterCustomScrollBar(HINSTANCE instance)
+{
+    WNDCLASSW wc{};
+
+    wc.lpfnWndProc = CustomScrollBarProc;
+    wc.hInstance = instance;
+    wc.lpszClassName = CUSTOM_SCROLLBAR_CLASS;
+    wc.hCursor = LoadCursor(nullptr, IDC_ARROW);
+    wc.hbrBackground = nullptr;
+
+    if (RegisterClassW(&wc))
+        return true;
+
+    return GetLastError() == ERROR_CLASS_ALREADY_EXISTS;
+}
+
+LRESULT CALLBACK LogEditSubclassProc(
+    HWND hwnd,
+    UINT message,
+    WPARAM wParam,
+    LPARAM lParam,
+    UINT_PTR uIdSubclass,
+    DWORD_PTR dwRefData)
+{
+    switch (message)
+    {
+    case WM_MOUSEWHEEL:
+    {
+        HandleLogMouseWheel(wParam);
+        return 0;
+    }
+
+    case WM_NCDESTROY:
+    {
+        RemoveWindowSubclass(
+            hwnd,
+            LogEditSubclassProc,
+            uIdSubclass
+        );
+
+        break;
+    }
+    }
+
+    return DefSubclassProc(
+        hwnd,
+        message,
+        wParam,
+        lParam
     );
-
-    HPEN switchPen = CreatePen(
-        PS_SOLID,
-        1,
-        running
-        ? RGB(35, 120, 85)
-        : RGB(75, 80, 90)
-    );
-
-    HPEN previousPen = (HPEN)SelectObject(
-        hdc,
-        switchPen
-    );
-
-    RoundRect(
-        hdc,
-        switchRect.left,
-        switchRect.top,
-        switchRect.right,
-        switchRect.bottom,
-        22,
-        22
-    );
-
-    SelectObject(hdc, previousBrush);
-    SelectObject(hdc, previousPen);
-
-    DeleteObject(switchBrush);
-    DeleteObject(switchPen);
-
-    // Switch knob
-    HBRUSH knobBrush = CreateSolidBrush(RGB(245, 245, 245));
-
-    previousBrush = (HBRUSH)SelectObject(
-        hdc,
-        knobBrush
-    );
-
-    int knobX = running ? 444 : 423;
-
-    Ellipse(
-        hdc,
-        knobX,
-        96,
-        knobX + 18,
-        114
-    );
-
-    SelectObject(hdc, previousBrush);
-    DeleteObject(knobBrush);
-
-    // --------------------------------------------------------
-    // LOG HEADER
-    // --------------------------------------------------------
-
-    SelectObject(hdc, separatorPen);
-
-    MoveToEx(hdc, 12, 132, nullptr);
-    LineTo(hdc, 468, 132);
-
-    oldFont = (HFONT)SelectObject(hdc, g_fontNormal);
-    SetTextColor(hdc, UI_COLOR_TEXT);
-
-    TextOutW(hdc, 12, 143, L"LOG", 3);
-
-    SelectObject(hdc, oldFont);
-
-    // --------------------------------------------------------
-    // FOOTER
-    // --------------------------------------------------------
-
-    oldFont = (HFONT)SelectObject(hdc, g_fontSmall);
-    SetTextColor(hdc, UI_COLOR_MUTED);
-
-    const wchar_t* footerText = L"AOI Auto Recovery Client";
-
-    SIZE footerSize{};
-
-    GetTextExtentPoint32W(
-        hdc,
-        footerText,
-        static_cast<int>(wcslen(footerText)),
-        &footerSize
-    );
-
-    int footerX = (CLIENT_WIDTH - footerSize.cx) / 2;
-
-    TextOutW(
-        hdc,
-        footerX,
-        317,
-        footerText,
-        static_cast<int>(wcslen(footerText))
-    );
-
-    SelectObject(hdc, oldFont);
-
-    SelectObject(hdc, oldPen);
-    DeleteObject(separatorPen);
 }
 
 // ============================================================
@@ -1077,60 +1925,66 @@ LRESULT CALLBACK WindowProc(
     {
     case WM_CREATE:
     {
+        g_mainWindow = hwnd;
+
         g_fontNormal = CreateFontW(
-            -16, 0, 0, 0,
+            -14, 0, 0, 0,
             FW_NORMAL,
             FALSE, FALSE, FALSE,
             DEFAULT_CHARSET,
             OUT_DEFAULT_PRECIS,
             CLIP_DEFAULT_PRECIS,
             CLEARTYPE_QUALITY,
-            DEFAULT_PITCH,
+            DEFAULT_PITCH | FF_DONTCARE,
             L"Segoe UI"
         );
 
         g_fontTitle = CreateFontW(
-            -23, 0, 0, 0,
-            FW_BOLD,
+            -16, 0, 0, 0,
+            FW_SEMIBOLD,
             FALSE, FALSE, FALSE,
             DEFAULT_CHARSET,
             OUT_DEFAULT_PRECIS,
             CLIP_DEFAULT_PRECIS,
             CLEARTYPE_QUALITY,
-            DEFAULT_PITCH,
+            DEFAULT_PITCH | FF_DONTCARE,
             L"Segoe UI"
         );
 
         g_fontSmall = CreateFontW(
-            -12, 0, 0, 0,
+            -10, 0, 0, 0,
             FW_NORMAL,
             FALSE, FALSE, FALSE,
             DEFAULT_CHARSET,
             OUT_DEFAULT_PRECIS,
             CLIP_DEFAULT_PRECIS,
             CLEARTYPE_QUALITY,
-            DEFAULT_PITCH,
+            DEFAULT_PITCH | FF_DONTCARE,
             L"Segoe UI"
         );
 
-        g_backgroundBrush = CreateSolidBrush(UI_COLOR_BACKGROUND);
-        g_editBrush = CreateSolidBrush(UI_COLOR_PANEL);
+        g_backgroundBrush =
+            CreateSolidBrush(UI_COLOR_BACKGROUND);
 
-        // ----------------------------------------------------
+        g_editBrush =
+            CreateSolidBrush(RGB(255, 255, 255));
+
+        // ------------------------------------------------
         // SERVER IP INPUT
-        // ----------------------------------------------------
+        // ------------------------------------------------
 
         g_ipEdit = CreateWindowExW(
-            WS_EX_CLIENTEDGE,
+            0,
             L"EDIT",
             L"1.1.1.1",
-            WS_CHILD | WS_VISIBLE | ES_AUTOHSCROLL,
-            95,
-            94,
-            260,
-            24,
+            WS_CHILD |
+            WS_VISIBLE |
+            WS_TABSTOP |
+            ES_AUTOHSCROLL,
+            101, 96,
+            248, 20,
             hwnd,
-            (HMENU)IDC_IP_EDIT,
+            reinterpret_cast<HMENU>(IDC_IP_EDIT),
             GetModuleHandleW(nullptr),
             nullptr
         );
@@ -1138,86 +1992,158 @@ LRESULT CALLBACK WindowProc(
         SendMessageW(
             g_ipEdit,
             WM_SETFONT,
-            (WPARAM)g_fontNormal,
+            reinterpret_cast<WPARAM>(g_fontNormal),
             TRUE
         );
 
-        // ----------------------------------------------------
+        // ------------------------------------------------
         // LOG WINDOW
-        // ----------------------------------------------------
-
-        g_richEditModule = LoadLibraryW(L"Msftedit.dll");
+        // ------------------------------------------------
 
         g_logEdit = CreateWindowExW(
-            WS_EX_CLIENTEDGE,
-            L"RICHEDIT50W",
+            0,
+            MSFTEDIT_CLASS,
             L"",
-            WS_CHILD | WS_VISIBLE |
+            WS_CHILD |
+            WS_VISIBLE |
             ES_MULTILINE |
+            ES_AUTOVSCROLL |
             ES_READONLY |
-            WS_VSCROLL |
-            ES_AUTOVSCROLL,
-            12,
-            166,
-            456,
-            145,
+            ES_NOHIDESEL,
+            16, 170, 431, 137,
             hwnd,
-            (HMENU)IDC_LOG_EDIT,
+            reinterpret_cast<HMENU>(IDC_LOG_EDIT),
             GetModuleHandleW(nullptr),
             nullptr
         );
 
-        SendMessageW(
-            g_logEdit,
-            WM_SETFONT,
-            (WPARAM)g_fontSmall,
-            TRUE
-        );
+        if (g_logEdit)
+        {
+            SetWindowSubclass(
+                g_logEdit,
+                LogEditSubclassProc,
+                1,
+                0
+            );
+        }
 
-        SendMessageW(
-            g_logEdit,
-            EM_SETBKGNDCOLOR,
+        g_customScrollBar = CreateWindowExW(
             0,
-            UI_COLOR_PANEL
+            CUSTOM_SCROLLBAR_CLASS,
+            L"",
+            WS_CHILD | WS_VISIBLE,
+            447, 170,
+            SCROLLBAR_WIDTH, 137,
+            hwnd,
+            nullptr,
+            GetModuleHandleW(nullptr),
+            nullptr
         );
 
-        CHARFORMAT2W logFormat = {};
+        ShowScrollBar(g_logEdit, SB_VERT, FALSE);
 
-        logFormat.cbSize = sizeof(logFormat);
-        logFormat.dwMask = CFM_COLOR | CFM_FACE | CFM_SIZE;
-        logFormat.crTextColor = UI_COLOR_TEXT;
-        logFormat.yHeight = 150;
-
-        wcscpy_s(
-            logFormat.szFaceName,
-            LF_FACESIZE,
-            L"Consolas"
+        SetWindowPos(
+            g_customScrollBar,
+            HWND_TOP,
+            447, 170,
+            SCROLLBAR_WIDTH, 137,
+            SWP_SHOWWINDOW
         );
 
-        SendMessageW(
-            g_logEdit,
-            EM_SETCHARFORMAT,
-            SCF_ALL,
-            (LPARAM)&logFormat
-        );
+        if (g_logEdit)
+        {
+            ShowScrollBar(g_logEdit, SB_VERT, FALSE);
 
-        // Register logger callback
+            SendMessageW(
+                g_logEdit,
+                WM_SETFONT,
+                reinterpret_cast<WPARAM>(g_fontNormal),
+                TRUE
+            );
+
+            SendMessageW(
+                g_logEdit,
+                EM_SETBKGNDCOLOR,
+                0,
+                COLOR_LOG_BACKGROUND
+            );
+
+            SendMessageW(
+                g_logEdit,
+                EM_SETMARGINS,
+                EC_LEFTMARGIN | EC_RIGHTMARGIN,
+                MAKELONG(10, 10)
+            );
+        }
+
         AOILogger::SetCallback(AppendLogToUI);
 
-        AppendLogText(L"[INFO] AOI Recovery Client initialized.\r\n");
+        AppendLogToUI(
+            "[INFO] AOI Recovery Client UI initialized."
+        );
+
+        AppendLogToUI(
+            "[INFO] Client is currently OFF."
+        );
 
         return 0;
     }
 
+    // ----------------------------------------------------
+    // EDIT COLOR
+    // ----------------------------------------------------
+
     case WM_CTLCOLOREDIT:
     {
-        HDC hdc = (HDC)wParam;
+        HDC hdc = reinterpret_cast<HDC>(wParam);
 
-        SetTextColor(hdc, UI_COLOR_TEXT);
-        SetBkColor(hdc, UI_COLOR_PANEL);
+        SetTextColor(hdc, COLOR_TEXT);
+        SetBkColor(hdc, RGB(255, 255, 255));
 
-        return (LRESULT)g_editBrush;
+        return reinterpret_cast<LRESULT>(g_editBrush);
     }
+
+    // ----------------------------------------------------
+    // ANIMATION TIMER
+    // ----------------------------------------------------
+
+    case WM_TIMER:
+    {
+        if (wParam == SWITCH_TIMER_ID)
+        {
+            float difference =
+                g_switchTarget - g_switchProgress;
+
+            if (difference > -0.015f &&
+                difference < 0.015f)
+            {
+                g_switchProgress = g_switchTarget;
+
+                KillTimer(hwnd, SWITCH_TIMER_ID);
+            }
+            else
+            {
+                g_switchProgress += difference * 0.35f;
+            }
+
+            RECT switchRect{ 415, 88, 473, 123 };
+
+            InvalidateRect(
+                hwnd,
+                &switchRect,
+                FALSE
+            );
+        }
+
+        return 0;
+    }
+
+    // ----------------------------------------------------
+    // DOUBLE BUFFERED PAINT
+    // ----------------------------------------------------
+
+    case WM_ERASEBKGND:
+        return 1;
 
     case WM_PAINT:
     {
@@ -1225,42 +2151,63 @@ LRESULT CALLBACK WindowProc(
 
         HDC hdc = BeginPaint(hwnd, &ps);
 
+        RECT clientRect{};
+        GetClientRect(hwnd, &clientRect);
+
+        int width =
+            clientRect.right - clientRect.left;
+
+        int height =
+            clientRect.bottom - clientRect.top;
+
         HDC memoryDC = CreateCompatibleDC(hdc);
 
-        HBITMAP bitmap = CreateCompatibleBitmap(
-            hdc,
-            CLIENT_WIDTH,
-            CLIENT_HEIGHT
-        );
+        HBITMAP memoryBitmap =
+            CreateCompatibleBitmap(
+                hdc,
+                width,
+                height
+            );
 
-        HBITMAP oldBitmap = (HBITMAP)SelectObject(
-            memoryDC,
-            bitmap
-        );
+        if (memoryDC && memoryBitmap)
+        {
+            HBITMAP oldBitmap =
+                static_cast<HBITMAP>(
+                    SelectObject(memoryDC, memoryBitmap)
+                    );
 
-        DrawClientUI(memoryDC);
+            DrawClientUI(memoryDC);
 
-        BitBlt(
-            hdc,
-            0,
-            0,
-            CLIENT_WIDTH,
-            CLIENT_HEIGHT,
-            memoryDC,
-            0,
-            0,
-            SRCCOPY
-        );
+            BitBlt(
+                hdc,
+                0, 0,
+                width, height,
+                memoryDC,
+                0, 0,
+                SRCCOPY
+            );
 
-        SelectObject(memoryDC, oldBitmap);
+            SelectObject(memoryDC, oldBitmap);
+        }
+        else
+        {
+            DrawClientUI(hdc);
+        }
 
-        DeleteObject(bitmap);
-        DeleteDC(memoryDC);
+        if (memoryBitmap)
+            DeleteObject(memoryBitmap);
+
+        if (memoryDC)
+            DeleteDC(memoryDC);
 
         EndPaint(hwnd, &ps);
 
         return 0;
     }
+
+    // ----------------------------------------------------
+    // SWITCH CLICK
+    // ----------------------------------------------------
 
     case WM_LBUTTONUP:
     {
@@ -1270,32 +2217,42 @@ LRESULT CALLBACK WindowProc(
         if (x >= 416 && x <= 472 &&
             y >= 88 && y <= 122)
         {
-            if (!g_workerActive)
-            {
-                StartClient();
-            }
-            else if (g_clientRunning)
+            if (g_clientRunning.load())
             {
                 StopClient();
             }
+            else if (!g_workerActive.load())
+            {
+                StartClient();
+            }
+
+            InvalidateRect(hwnd, nullptr, FALSE);
         }
 
         return 0;
     }
+
+    // ----------------------------------------------------
+    // LOG MESSAGE
+    // ----------------------------------------------------
 
     case WM_APP_LOG:
     {
-        std::wstring* logText =
+        std::wstring* text =
             reinterpret_cast<std::wstring*>(lParam);
 
-        if (logText)
+        if (text)
         {
-            AppendLogText(*logText);
-            delete logText;
+            AppendLog(*text);
+            delete text;
         }
 
         return 0;
     }
+
+    // ----------------------------------------------------
+    // WORKER STOPPED
+    // ----------------------------------------------------
 
     case WM_APP_WORKER_STOPPED:
     {
@@ -1304,19 +2261,39 @@ LRESULT CALLBACK WindowProc(
 
         EnableWindow(g_ipEdit, TRUE);
 
-        InvalidateRect(hwnd, nullptr, TRUE);
+        AnimateSwitch(false);
+
+        InvalidateRect(hwnd, nullptr, FALSE);
 
         return 0;
     }
 
+    // ----------------------------------------------------
+    // MOUSE WHEEL
+    // ----------------------------------------------------
+
+    case WM_MOUSEWHEEL:
+    {
+        HandleLogMouseWheel(wParam);
+        return 0;
+    }
+
+    // ----------------------------------------------------
+    // DESTROY
+    // ----------------------------------------------------
+
     case WM_DESTROY:
     {
+        KillTimer(hwnd, SWITCH_TIMER_ID);
+
         StopClient();
 
         if (g_workerThread.joinable())
             g_workerThread.join();
 
-        AOILogger::SetCallback({});
+        AOILogger::SetCallback(nullptr);
+
+        g_mainWindow = nullptr;
 
         if (g_fontNormal)
             DeleteObject(g_fontNormal);
@@ -1333,12 +2310,36 @@ LRESULT CALLBACK WindowProc(
         if (g_editBrush)
             DeleteObject(g_editBrush);
 
-        if (g_richEditModule)
-            FreeLibrary(g_richEditModule);
+        if (g_customScrollBar)
+        {
+            DestroyWindow(g_customScrollBar);
+            g_customScrollBar = nullptr;
+        }
 
         PostQuitMessage(0);
 
         return 0;
+    }
+
+    case WM_COMMAND:
+    {
+        if (LOWORD(wParam) == IDC_IP_EDIT &&
+            (HIWORD(wParam) == EN_SETFOCUS ||
+                HIWORD(wParam) == EN_KILLFOCUS))
+        {
+            RECT ipBorder{ 94, 88, 356, 124 };
+            InvalidateRect(hwnd, &ipBorder, FALSE);
+            return 0;
+        }
+
+        if (LOWORD(wParam) == IDC_LOG_EDIT &&
+            HIWORD(wParam) == EN_VSCROLL)
+        {
+            UpdateCustomScrollBar();
+            return 0;
+        }
+
+        break;
     }
     }
 
@@ -1360,9 +2361,37 @@ int WINAPI wWinMain(
     PWSTR,
     int nCmdShow)
 {
-    const wchar_t CLASS_NAME[] = L"AOIRecoveryClientWindow";
+    g_richEditModule = LoadLibraryW(L"Msftedit.dll");
 
-    WNDCLASSW wc = {};
+    if (!g_richEditModule)
+    {
+        MessageBoxW(
+            nullptr,
+            L"Cannot load Msftedit.dll",
+            L"AOI Recovery Client",
+            MB_ICONERROR
+        );
+
+        return 1;
+    }
+
+    if (!RegisterCustomScrollBar(hInstance))
+    {
+        MessageBoxW(
+            nullptr,
+            L"Cannot register Custom Scrollbar.",
+            L"AOI Recovery",
+            MB_ICONERROR
+        );
+
+        FreeLibrary(g_richEditModule);
+        return 1;
+    }
+
+    const wchar_t CLASS_NAME[] =
+        L"AOIRecoveryClientWindow";
+
+    WNDCLASSW wc{};
 
     wc.lpfnWndProc = WindowProc;
     wc.hInstance = hInstance;
@@ -1370,55 +2399,68 @@ int WINAPI wWinMain(
     wc.hCursor = LoadCursor(nullptr, IDC_ARROW);
     wc.hbrBackground = nullptr;
 
-    RegisterClassW(&wc);
+    wc.hIcon = LoadIconW(
+        hInstance,
+        MAKEINTRESOURCEW(101)
+    );
 
-    RECT windowRect{
-        0,
-        0,
+    if (!RegisterClassW(&wc))
+    {
+        FreeLibrary(g_richEditModule);
+        return 1;
+    }
+
+    RECT rect{
+        0, 0,
         CLIENT_WIDTH,
         CLIENT_HEIGHT
     };
 
-    AdjustWindowRect(
-        &windowRect,
+    DWORD windowStyle =
         WS_OVERLAPPED |
         WS_CAPTION |
         WS_SYSMENU |
-        WS_MINIMIZEBOX,
+        WS_MINIMIZEBOX;
+
+    AdjustWindowRect(
+        &rect,
+        windowStyle,
         FALSE
     );
 
-    g_mainWindow = CreateWindowExW(
+    HWND hwnd = CreateWindowExW(
         0,
         CLASS_NAME,
-        L"AOI Auto Recovery Client",
-        WS_OVERLAPPED |
-        WS_CAPTION |
-        WS_SYSMENU |
-        WS_MINIMIZEBOX,
+        L"AOI Client",
+        windowStyle,
         CW_USEDEFAULT,
         CW_USEDEFAULT,
-        windowRect.right - windowRect.left,
-        windowRect.bottom - windowRect.top,
+        rect.right - rect.left,
+        rect.bottom - rect.top,
         nullptr,
         nullptr,
         hInstance,
         nullptr
     );
 
-    if (!g_mainWindow)
-        return 0;
+    if (!hwnd)
+    {
+        FreeLibrary(g_richEditModule);
+        return 1;
+    }
 
-    ShowWindow(g_mainWindow, nCmdShow);
-    UpdateWindow(g_mainWindow);
+    ShowWindow(hwnd, nCmdShow);
+    UpdateWindow(hwnd);
 
     MSG msg{};
 
-    while (GetMessageW(&msg, nullptr, 0, 0))
+    while (GetMessageW(&msg, nullptr, 0, 0) > 0)
     {
         TranslateMessage(&msg);
         DispatchMessageW(&msg);
     }
+
+    FreeLibrary(g_richEditModule);
 
     return static_cast<int>(msg.wParam);
 }

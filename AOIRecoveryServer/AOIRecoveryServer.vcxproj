@@ -149,6 +149,13 @@
     <ClInclude Include="..\Common\Logger.h" />
     <ClInclude Include="..\Common\Network.h" />
     <ClInclude Include="LauncherAutomation.h" />
+    <ClInclude Include="resource.h" />
+  </ItemGroup>
+  <ItemGroup>
+    <ResourceCompile Include="AOIRecoveryServer.rc" />
+  </ItemGroup>
+  <ItemGroup>
+    <Image Include="AOI_Server.ico" />
   </ItemGroup>
   <Import Project="$(VCTargetsPath)\Microsoft.Cpp.targets" />
   <ImportGroup Label="ExtensionTargets">

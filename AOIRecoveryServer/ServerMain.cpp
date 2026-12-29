@@ -4,7 +4,9 @@
 #include <winsock2.h>
 #include <ws2tcpip.h>
 #include <windows.h>
+#include <windowsx.h>
 #include <richedit.h>
+#include "resource.h"
 
 #include <string>
 #include <thread>
@@ -18,7 +20,9 @@
 #include "../Common/Network.h"
 #include "../Common/Logger.h"
 #include "LauncherAutomation.h"
+#include <commctrl.h>
 
+#pragma comment(lib, "comctl32.lib")
 #pragma comment(lib, "Ws2_32.lib")
 
 // ============================================================
@@ -77,6 +81,25 @@ constexpr UINT SWITCH_TIMER_INTERVAL = 16;
 
 std::mutex g_ipMutex;
 std::wstring g_serverIP;
+
+HWND g_customScrollBar = nullptr;
+
+bool g_scrollDragging = false;
+int g_scrollDragOffset = 0;
+
+constexpr COLORREF SCROLL_TRACK_COLOR = RGB(17, 24, 39);
+constexpr COLORREF SCROLL_THUMB_COLOR = RGB(71, 85, 105);
+constexpr COLORREF SCROLL_THUMB_HOVER = RGB(100, 116, 139);
+constexpr COLORREF SCROLL_THUMB_DRAG = RGB(148, 163, 184);
+
+constexpr int SCROLLBAR_WIDTH = 17;
+constexpr int SCROLLBAR_THUMB_WIDTH = 6;
+constexpr int SCROLLBAR_MIN_THUMB = 18;
+
+const wchar_t* CUSTOM_SCROLLBAR_CLASS =
+L"AOICustomLogScrollBar";
+
+void UpdateCustomScrollBar();
 
 // ============================================================
 // LOG CONVERSION
@@ -342,6 +365,9 @@ void AppendLog(const std::wstring& text)
         GetLogMessageColor(message),
         200
     );
+
+    ShowScrollBar(g_logEdit, SB_VERT, FALSE);
+    UpdateCustomScrollBar();
 }
 
 // ============================================================
@@ -704,13 +730,26 @@ void DrawServerUI(HDC hdc)
     // FOOTER
     // --------------------------------------------------------
 
-    DrawText(
-        hdc,
-        L"Copyright by Sbtxh",
-        12, 317,
-        g_fontSmall,
-        COLOR_MUTED
+    HFONT oldFooterFont = (HFONT)SelectObject(hdc, g_fontSmall);
+
+    const wchar_t* footerText = L"Copyright by Sbtxh";
+    SIZE footerSize{};
+
+    GetTextExtentPoint32W(
+        hdc, footerText,
+        static_cast<int>(wcslen(footerText)),
+        &footerSize
     );
+
+    int footerX = (CLIENT_WIDTH - footerSize.cx) / 2;
+
+    SetBkMode(hdc, TRANSPARENT);
+    SetTextColor(hdc, RGB(150, 150, 150));
+
+    TextOutW(hdc, footerX, 317, footerText,
+        static_cast<int>(wcslen(footerText)));
+
+    SelectObject(hdc, oldFooterFont);
 }
 
 // ============================================================
@@ -1190,6 +1229,509 @@ void StopServer()
     InvalidateRect(g_mainWindow, nullptr, FALSE);
 }
 
+
+int GetLogTotalLines()
+{
+    if (!g_logEdit)
+        return 0;
+
+    return static_cast<int>(
+        SendMessageW(g_logEdit, EM_GETLINECOUNT, 0, 0)
+        );
+}
+
+int GetLogVisibleLines()
+{
+    if (!g_logEdit)
+        return 1;
+
+    RECT rc{};
+    SendMessageW(
+        g_logEdit,
+        EM_GETRECT,
+        0,
+        reinterpret_cast<LPARAM>(&rc)
+    );
+
+    HFONT hFont = reinterpret_cast<HFONT>(
+        SendMessageW(g_logEdit, WM_GETFONT, 0, 0)
+        );
+
+    HDC hdc = GetDC(g_logEdit);
+
+    if (!hdc)
+        return 1;
+
+    HFONT oldFont = nullptr;
+
+    if (hFont)
+        oldFont = static_cast<HFONT>(SelectObject(hdc, hFont));
+
+    TEXTMETRICW tm{};
+    GetTextMetricsW(hdc, &tm);
+
+    if (oldFont)
+        SelectObject(hdc, oldFont);
+
+    ReleaseDC(g_logEdit, hdc);
+
+    int lineHeight = tm.tmHeight + tm.tmExternalLeading;
+
+    if (lineHeight <= 0)
+        return 1;
+
+    int textHeight = rc.bottom - rc.top;
+
+    int visibleLines = textHeight / lineHeight;
+
+    if (visibleLines < 1)
+        visibleLines = 1;
+
+    return visibleLines;
+}
+
+int GetLogFirstVisibleLine()
+{
+    if (!g_logEdit)
+        return 0;
+
+    return static_cast<int>(
+        SendMessageW(g_logEdit, EM_GETFIRSTVISIBLELINE, 0, 0)
+        );
+}
+
+RECT GetCustomThumbRect(HWND hwnd)
+{
+    RECT rc{};
+    GetClientRect(hwnd, &rc);
+
+    RECT thumb{};
+
+    int height = rc.bottom - rc.top;
+    int trackHeight = height - 8;
+
+    if (trackHeight <= 0)
+        return thumb;
+
+    int totalLines = GetLogTotalLines();
+    int visibleLines = GetLogVisibleLines();
+
+    if (totalLines <= visibleLines)
+        return thumb;
+
+    int maxPosition = totalLines - visibleLines;
+
+    int thumbHeight =
+        (trackHeight * visibleLines) / totalLines;
+
+    if (thumbHeight < SCROLLBAR_MIN_THUMB)
+        thumbHeight = SCROLLBAR_MIN_THUMB;
+
+    if (thumbHeight > trackHeight)
+        thumbHeight = trackHeight;
+
+    int available = trackHeight - thumbHeight;
+
+    int position = GetLogFirstVisibleLine();
+
+    if (position < 0)
+        position = 0;
+
+    if (position > maxPosition)
+        position = maxPosition;
+
+    int thumbTop = 4;
+
+    if (maxPosition > 0)
+    {
+        thumbTop +=
+            (available * position) / maxPosition;
+    }
+
+    thumb.left =
+        (rc.right - SCROLLBAR_THUMB_WIDTH) / 2;
+
+    thumb.right =
+        thumb.left + SCROLLBAR_THUMB_WIDTH;
+
+    thumb.top = thumbTop;
+    thumb.bottom = thumbTop + thumbHeight;
+
+    return thumb;
+}
+
+void ScrollToPosition(int position)
+{
+    if (!g_logEdit)
+        return;
+
+    int total = GetLogTotalLines();
+    int visible = GetLogVisibleLines();
+
+    int maxPosition = total - visible;
+
+    if (maxPosition < 0)
+        maxPosition = 0;
+
+    if (position < 0)
+        position = 0;
+
+    if (position > maxPosition)
+        position = maxPosition;
+
+    int current = GetLogFirstVisibleLine();
+
+    int delta = position - current;
+
+    if (delta != 0)
+    {
+        SendMessageW(
+            g_logEdit,
+            EM_LINESCROLL,
+            0,
+            delta
+        );
+    }
+
+    if (g_customScrollBar)
+    {
+        InvalidateRect(
+            g_customScrollBar,
+            nullptr,
+            FALSE
+        );
+    }
+}
+
+void UpdateCustomScrollBar()
+{
+    if (!g_customScrollBar || !g_logEdit)
+        return;
+
+    SCROLLINFO si{};
+    si.cbSize = sizeof(si);
+    si.fMask = SIF_ALL;
+
+    GetScrollInfo(g_logEdit, SB_VERT, &si);
+
+    int totalRange = si.nMax - si.nMin + 1;
+
+    bool needed =
+        totalRange > static_cast<int>(si.nPage);
+
+    ShowWindow(
+        g_customScrollBar,
+        needed ? SW_SHOW : SW_HIDE
+    );
+
+    ShowScrollBar(g_logEdit, SB_VERT, FALSE);
+
+    InvalidateRect(
+        g_customScrollBar,
+        nullptr,
+        FALSE
+    );
+}
+
+void HandleLogMouseWheel(WPARAM wParam)
+{
+    if (!g_logEdit)
+        return;
+
+    int delta = GET_WHEEL_DELTA_WPARAM(wParam);
+
+    if (delta == 0)
+        return;
+
+    int lines = 3;
+
+    int current = GetLogFirstVisibleLine();
+
+    int direction = delta > 0 ? -1 : 1;
+
+    int steps = abs(delta) / WHEEL_DELTA;
+
+    if (steps < 1)
+        steps = 1;
+
+    ScrollToPosition(
+        current + direction * lines * steps
+    );
+
+    UpdateCustomScrollBar();
+}
+
+LRESULT CALLBACK CustomScrollBarProc(
+    HWND hwnd,
+    UINT message,
+    WPARAM wParam,
+    LPARAM lParam)
+{
+    static bool hovered = false;
+
+    switch (message)
+    {
+    case WM_ERASEBKGND:
+        return 1;
+
+    case WM_PAINT:
+    {
+        PAINTSTRUCT ps{};
+        HDC hdc = BeginPaint(hwnd, &ps);
+
+        RECT rc{};
+        GetClientRect(hwnd, &rc);
+
+        HBRUSH background =
+            CreateSolidBrush(SCROLL_TRACK_COLOR);
+
+        FillRect(hdc, &rc, background);
+        DeleteObject(background);
+
+        RECT thumb = GetCustomThumbRect(hwnd);
+
+        if (thumb.bottom > thumb.top)
+        {
+            COLORREF color =
+                g_scrollDragging
+                ? SCROLL_THUMB_DRAG
+                : hovered
+                ? SCROLL_THUMB_HOVER
+                : SCROLL_THUMB_COLOR;
+
+            HBRUSH brush = CreateSolidBrush(color);
+            HPEN pen = CreatePen(PS_NULL, 0, color);
+
+            HBRUSH oldBrush =
+                (HBRUSH)SelectObject(hdc, brush);
+
+            HPEN oldPen =
+                (HPEN)SelectObject(hdc, pen);
+
+            RoundRect(
+                hdc,
+                thumb.left,
+                thumb.top,
+                thumb.right,
+                thumb.bottom,
+                SCROLLBAR_THUMB_WIDTH,
+                SCROLLBAR_THUMB_WIDTH
+            );
+
+            SelectObject(hdc, oldBrush);
+            SelectObject(hdc, oldPen);
+
+            DeleteObject(brush);
+            DeleteObject(pen);
+        }
+
+        EndPaint(hwnd, &ps);
+        return 0;
+    }
+
+    case WM_MOUSEMOVE:
+    {
+        if (g_scrollDragging)
+        {
+            RECT rc{};
+            GetClientRect(hwnd, &rc);
+
+            RECT thumb = GetCustomThumbRect(hwnd);
+
+            int y = GET_Y_LPARAM(lParam);
+
+            int thumbHeight =
+                thumb.bottom - thumb.top;
+
+            int trackHeight =
+                rc.bottom - rc.top - 8;
+
+            int available =
+                trackHeight - thumbHeight;
+
+            int totalLines = GetLogTotalLines();
+            int visibleLines = GetLogVisibleLines();
+
+            int maxPosition =
+                totalLines - visibleLines;
+
+            if (maxPosition < 0)
+                maxPosition = 0;
+
+            if (available > 0 && maxPosition > 0)
+            {
+                int newTop =
+                    y - g_scrollDragOffset - 4;
+
+                if (newTop < 0)
+                    newTop = 0;
+
+                if (newTop > available)
+                    newTop = available;
+
+                int position =
+                    (newTop * maxPosition) / available;
+
+                ScrollToPosition(position);
+            }
+
+            return 0;
+        }
+
+        if (!hovered)
+        {
+            hovered = true;
+
+            TRACKMOUSEEVENT tme{};
+            tme.cbSize = sizeof(tme);
+            tme.dwFlags = TME_LEAVE;
+            tme.hwndTrack = hwnd;
+
+            TrackMouseEvent(&tme);
+
+            InvalidateRect(hwnd, nullptr, FALSE);
+        }
+
+        return 0;
+    }
+
+    case WM_MOUSELEAVE:
+    {
+        hovered = false;
+        InvalidateRect(hwnd, nullptr, FALSE);
+        return 0;
+    }
+
+    case WM_LBUTTONDOWN:
+    {
+        SetFocus(g_logEdit);
+
+        RECT thumb = GetCustomThumbRect(hwnd);
+
+        int y = GET_Y_LPARAM(lParam);
+
+        if (y >= thumb.top && y <= thumb.bottom)
+        {
+            g_scrollDragging = true;
+            g_scrollDragOffset = y - thumb.top;
+
+            SetCapture(hwnd);
+            InvalidateRect(hwnd, nullptr, FALSE);
+        }
+        else
+        {
+            int visibleLines = GetLogVisibleLines();
+            int currentPosition = GetLogFirstVisibleLine();
+
+            if (y < thumb.top)
+            {
+                ScrollToPosition(
+                    currentPosition - visibleLines
+                );
+            }
+            else
+            {
+                ScrollToPosition(
+                    currentPosition + visibleLines
+                );
+            }
+
+            UpdateCustomScrollBar();
+        }
+
+        return 0;
+    }
+
+    case WM_LBUTTONUP:
+    {
+        if (g_scrollDragging)
+        {
+            g_scrollDragging = false;
+
+            ReleaseCapture();
+
+            InvalidateRect(hwnd, nullptr, FALSE);
+            UpdateCustomScrollBar();
+        }
+
+        return 0;
+    }
+
+    case WM_CAPTURECHANGED:
+    {
+        g_scrollDragging = false;
+
+        InvalidateRect(hwnd, nullptr, FALSE);
+        return 0;
+    }
+
+    case WM_MOUSEWHEEL:
+    {
+        HandleLogMouseWheel(wParam);
+        return 0;
+    }
+    }
+
+    return DefWindowProcW(
+        hwnd,
+        message,
+        wParam,
+        lParam
+    );
+}
+
+bool RegisterCustomScrollBar(HINSTANCE instance)
+{
+    WNDCLASSW wc{};
+
+    wc.lpfnWndProc = CustomScrollBarProc;
+    wc.hInstance = instance;
+    wc.lpszClassName = CUSTOM_SCROLLBAR_CLASS;
+    wc.hCursor = LoadCursor(nullptr, IDC_ARROW);
+    wc.hbrBackground = nullptr;
+
+    if (RegisterClassW(&wc))
+        return true;
+
+    return GetLastError() == ERROR_CLASS_ALREADY_EXISTS;
+}
+
+LRESULT CALLBACK LogEditSubclassProc(
+    HWND hwnd,
+    UINT message,
+    WPARAM wParam,
+    LPARAM lParam,
+    UINT_PTR uIdSubclass,
+    DWORD_PTR dwRefData)
+{
+    switch (message)
+    {
+    case WM_MOUSEWHEEL:
+    {
+        HandleLogMouseWheel(wParam);
+        return 0;
+    }
+
+    case WM_NCDESTROY:
+    {
+        RemoveWindowSubclass(
+            hwnd,
+            LogEditSubclassProc,
+            uIdSubclass
+        );
+
+        break;
+    }
+    }
+
+    return DefSubclassProc(
+        hwnd,
+        message,
+        wParam,
+        lParam
+    );
+}
+
 // ============================================================
 // WINDOW PROCEDURE
 // ============================================================
@@ -1253,19 +1795,49 @@ LRESULT CALLBACK WindowProc(
                 L"",
                 WS_CHILD |
                 WS_VISIBLE |
-                WS_VSCROLL |
                 ES_MULTILINE |
                 ES_AUTOVSCROLL |
                 ES_READONLY |
                 ES_NOHIDESEL,
-                16, 170, 448, 137,
+                16, 170, 431, 137,
                 hwnd,
                 reinterpret_cast<HMENU>(IDC_LOG_EDIT),
                 GetModuleHandleW(nullptr),
                 nullptr
             );
 
+            if (g_logEdit)
+            {
+                SetWindowSubclass(
+                    g_logEdit,
+                    LogEditSubclassProc,
+                    1,
+                    0
+                );
+            }
+
+            g_customScrollBar = CreateWindowExW(
+                0,
+                CUSTOM_SCROLLBAR_CLASS,
+                L"",
+                WS_CHILD | WS_VISIBLE,
+                447, 170,
+                SCROLLBAR_WIDTH, 137,
+                hwnd,
+                nullptr,
+                GetModuleHandleW(nullptr),
+                nullptr
+            );
+
             ShowScrollBar(g_logEdit, SB_VERT, FALSE);
+
+            SetWindowPos(
+                g_customScrollBar,
+                HWND_TOP,
+                447, 170,
+                SCROLLBAR_WIDTH, 137,
+                SWP_SHOWWINDOW
+            );
 
             if (g_logEdit)
             {
@@ -1500,6 +2072,12 @@ LRESULT CALLBACK WindowProc(
             if (g_backgroundBrush)
                 DeleteObject(g_backgroundBrush);
 
+            if (g_customScrollBar)
+            {
+                DestroyWindow(g_customScrollBar);
+                g_customScrollBar = nullptr;
+            }
+
             PostQuitMessage(0);
 
             return 0;
@@ -1507,19 +2085,8 @@ LRESULT CALLBACK WindowProc(
 
         case WM_MOUSEWHEEL:
         {
-            if (g_logEdit)
-            {
-                SendMessageW(
-                    g_logEdit,
-                    WM_MOUSEWHEEL,
-                    wParam,
-                    lParam
-                );
-
-                return 0;
-            }
-
-            break;
+            HandleLogMouseWheel(wParam);
+            return 0;
         }
 
         case WM_APP_IP_UPDATED:
@@ -1529,6 +2096,18 @@ LRESULT CALLBACK WindowProc(
             InvalidateRect(hwnd, &ipRect, FALSE);
 
             return 0;
+        }
+
+        case WM_COMMAND:
+        {
+            if (LOWORD(wParam) == IDC_LOG_EDIT &&
+                HIWORD(wParam) == EN_VSCROLL)
+            {
+                UpdateCustomScrollBar();
+                return 0;
+            }
+
+            break;
         }
     }
 
@@ -1565,6 +2144,19 @@ int WINAPI wWinMain(
         return 1;
     }
 
+    if (!RegisterCustomScrollBar(instance))
+    {
+        MessageBoxW(
+            nullptr,
+            L"Cannot register Custom Scrollbar.",
+            L"AOI Recovery",
+            MB_ICONERROR
+        );
+
+        FreeLibrary(g_richEditModule);
+        return 1;
+    }
+
     const wchar_t CLASS_NAME[] =
         L"AOIRecoveryServerWindow";
 
@@ -1575,6 +2167,11 @@ int WINAPI wWinMain(
     wc.lpszClassName = CLASS_NAME;
     wc.hCursor = LoadCursor(nullptr, IDC_ARROW);
     wc.hbrBackground = nullptr;
+
+    wc.hIcon = LoadIconW(
+        instance,
+        MAKEINTRESOURCEW(101)
+    );
 
     if (!RegisterClassW(&wc))
     {

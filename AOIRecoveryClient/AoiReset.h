@@ -22,6 +22,7 @@
 #include <string>
 #include <sstream>
 #include <iomanip>
+#include <functional>
 
 namespace AOIReset
 {
@@ -560,7 +561,9 @@ namespace AOIReset
             sizeof(INPUT)) == 2;
     }
 
-    inline bool ClickReset(bool requireAllowedCode = true)
+    inline bool ClickReset(
+        bool requireAllowedCode = true,
+        const std::function<bool(const std::string&)>& allowReset = {})
     {
         /*std::cout
             << "\n[INFO] Starting AOI RESET detection..."
@@ -694,6 +697,13 @@ namespace AOIReset
                 << "[SUCCESS] Allowed error code detected: "
                 << matchedCode
                 << std::endl;
+
+            // Cho Client kiểm tra giới hạn số lần RESET theo mã lỗi.
+            // Nếu đã đạt giới hạn, giữ popup lại và không click.
+            if (allowReset && !allowReset(matchedCode))
+            {
+                return false;
+            }
 
             // Giữ nguyên tọa độ RESET tương đối
             // đã sử dụng trong phiên bản trước.

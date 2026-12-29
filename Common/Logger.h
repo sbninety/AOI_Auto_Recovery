@@ -22,7 +22,10 @@ namespace AOILogger
 
     inline void SetCallback(LogCallback callback)
     {
-        std::lock_guard<std::mutex> lock(GetCallbackMutex());
+        std::lock_guard<std::mutex> lock(
+            GetCallbackMutex()
+        );
+
         GetCallback() = callback;
     }
 
@@ -30,21 +33,17 @@ namespace AOILogger
         const std::string& level,
         const std::string& message)
     {
-        std::string fullMessage = "[" + level + "] " + message;
+        std::string fullMessage =
+            "[" + level + "] " + message;
 
         std::cout << fullMessage << std::endl;
 
-        LogCallback callback = nullptr;
+        std::lock_guard<std::mutex> lock(
+            GetCallbackMutex()
+        );
 
-        {
-            std::lock_guard<std::mutex> lock(GetCallbackMutex());
-            callback = GetCallback();
-        }
-
-        if (callback)
-        {
-            callback(fullMessage);
-        }
+        if (GetCallback())
+            GetCallback()(fullMessage);
     }
 
     inline void Info(const std::string& message)
@@ -55,6 +54,11 @@ namespace AOILogger
     inline void Error(const std::string& message)
     {
         Write("ERROR", message);
+    }
+
+    inline void Warning(const std::string& message)
+    {
+        Write("WARNING", message);
     }
 
     inline void Simulation(const std::string& message)
